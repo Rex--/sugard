@@ -1,0 +1,13 @@
+/target
+
+# Secrets, private keys, pairing state, and personal health data
+certs.json
+certs.txt
+G7_keks_QR.png
+state.json
+g7_state.json
+logs/
+captures/
+*.jsonl
+*.jsonl.*
+.DS_Store

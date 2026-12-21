@@ -1,0 +1,49 @@
+[package]
+name = "sugard"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust Linux BLE glucose & Tandem insulin-pump daemon, live terminal dashboard, and Polybar/i3bar widget"
+license = "MIT"
+readme = "README.md"
+keywords = ["cgm", "dexcom", "tandem", "ble", "polybar"]
+categories = ["command-line-utilities", "hardware-support"]
+default-run = "sugard"
+
+[lib]
+name = "sugard"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sugard"
+path = "src/bin/sugard.rs"
+
+[[bin]]
+name = "sugarbar"
+path = "src/bin/sugarbar.rs"
+
+[dependencies]
+aes = "0.8"
+anyhow = "1"
+chrono = { version = "0.4", features = ["clock", "serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+hex = "0.4"
+libc = "0.2"
+p256 = { version = "0.13", features = ["arithmetic", "ecdsa", "pkcs8"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

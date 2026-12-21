@@ -1,0 +1,12 @@
+[Unit]
+Description=sugard — Pure-Rust BLE Glucose Daemon (Direct Dexcom G7)
+After=default.target bluetooth.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/sugard --source g7 --daemon
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

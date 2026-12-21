@@ -1,0 +1,12 @@
+[Unit]
+Description=sugard — Pure-Rust BLE Glucose & Insulin Pump Daemon (Tandem)
+After=default.target bluetooth.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/sugard --daemon
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
