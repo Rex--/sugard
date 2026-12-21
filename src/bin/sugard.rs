@@ -158,11 +158,11 @@ pub struct Cli {
     #[arg(long, env = "SUGAR_LOG_DIR")]
     pub log_dir: Option<PathBuf>,
 
-    /// Roll log files when size reaches this many bytes (default: 5 MiB, 0 to disable)
+    /// Roll log files when size reaches this many bytes (default: 10 MiB, 0 to disable)
     #[arg(long, default_value_t = DEFAULT_LOG_MAX_BYTES)]
     pub log_max_bytes: u64,
 
-    /// Number of rotated .N log backups to retain (default: 12)
+    /// Number of rotated .N log backups to retain (default: 100, ~1 GiB total)
     #[arg(long, default_value_t = DEFAULT_LOG_BACKUPS)]
     pub log_backups: usize,
 

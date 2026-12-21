@@ -17,8 +17,8 @@ use crate::protocol::{
 };
 
 pub const HEALTH_REFRESH_SECONDS: i64 = 1800; // 30 min
-pub const DEFAULT_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024; // 5 MiB (~48 days per file)
-pub const DEFAULT_LOG_BACKUPS: usize = 12; // ~1.5+ years
+pub const DEFAULT_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB (~96 days of 5m CGM / ~19 days of 1m CGM per file)
+pub const DEFAULT_LOG_BACKUPS: usize = 100; // ~1 GiB total (~26 years of 5m CGM / ~5+ years of 1m CGM)
 pub const MAX_MEMORY_READINGS: usize = 2000; // ~7 days in RAM
 pub const MAX_MEMORY_BOLUSES: usize = 5000; // ~1+ year of boluses in RAM
 /// Maximum on-sensor history buffer supported by Dexcom G7 via `0x59` backfill (24 hours).

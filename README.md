@@ -9,7 +9,7 @@
 - **Persistent, rolled JSONL logs in `~/.sugar/`** (override with `SUGAR_DATA_DIR` or explicit flags):
   - `state.json` (`0600`) — cached auth secrets, active source (`"tandem"` / `"g7"`), live telemetry, and backfill cursors (automatically migrates legacy `g7_state.json`).
   - `certs.json` (`0600`) — Dexcom KEKS certificate bundle (only required for `--source g7`).
-  - `logs/glucose.jsonl` & `logs/boluses.jsonl` — chronologically sorted logs with cross-source deduplication, size-based log rolling (default `5 MiB`, `12` backups), automatic chronological repacking after deep pump backfill, and `.1` continuity bridging.
+  - `logs/glucose.jsonl` & `logs/boluses.jsonl` — chronologically sorted logs with cross-source deduplication, size-based log rolling (default `10 MiB`, `100` backups — ~1 GiB total), automatic chronological repacking after deep pump backfill, and `.1` continuity bridging.
 
 ![sugard dashboard](docs/dashboard.png)
 
@@ -59,7 +59,7 @@ The dashboard adapts automatically to terminal size and active device:
    ./target/release/sugard --daemon
    ```
    - Subscribes to live `QUALIFYING_EVENTS` for immediate glucose, IOB, basal, and bolus updates, with a 60s safety refresh and 5-minute forward `HistoryLog` catch-up.
-   - Quietly backfills the pump's entire stored `HistoryLog` (both CGM readings and completed boluses) in resumable 128-entry chunks in the background without delaying live updates, then repacks logs cleanly into `<= 5 MiB` chronological files.
+   - Quietly backfills the pump's entire stored `HistoryLog` (both CGM readings and completed boluses) in resumable 128-entry chunks in the background without delaying live updates, then repacks logs cleanly into `<= 10 MiB` chronological files.
 
 ### Direct Dexcom G7 Setup & Live Sensor Swap (`--source g7`)
 
@@ -99,8 +99,8 @@ When `sugard.service` is running in G7 mode, `sugard pair` writes a pair request
 | `--log-dir <DIR>` | `<data-dir>/logs` | Directory for rolled JSONL logs (`glucose.jsonl`, `boluses.jsonl`) (env: `SUGAR_LOG_DIR`) |
 | `--state <PATH>` | `<data-dir>/state.json` | Persistent state & auth cache path (env: `SUGAR_STATE`) |
 | `--certs <PATH>` | `<data-dir>/certs.json` | Dexcom G7 KEKS certs bundle (env: `SUGAR_CERTS`; `--source g7` only) |
-| `--log-max-bytes <N>` | `5242880` (5 MiB) | Roll log files at this size (`0` to disable) |
-| `--log-backups <N>` | `12` | Number of rotated `.1`..`.N` backups to retain |
+| `--log-max-bytes <N>` | `10485760` (10 MiB) | Roll log files at this size (`0` to disable) |
+| `--log-backups <N>` | `100` | Number of rotated `.1`..`.N` backups to retain (~1 GiB total) |
 | `-v`, `--verbose` | off | Enable debug protocol logging |
 
 ---
