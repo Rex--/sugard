@@ -223,8 +223,82 @@ pub struct PumpState {
     pub earliest_history_seq: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub earliest_history_utc: Option<String>,
+    /// Un-fetched inclusive `[lo, hi]` sequence ranges left behind when a forward
+    /// `HistoryLog` sync stopped early (e.g., mid-stream BLE disconnect).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_history_gaps: Vec<(u32, u32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_utc: Option<String>,
+}
+
+/// Insert an inclusive sequence range `[lo, hi]` into `gaps`, sorting and coalescing
+/// any overlapping or adjacent ranges.
+pub fn add_history_gap(gaps: &mut Vec<(u32, u32)>, lo: u32, hi: u32) {
+    if lo > hi {
+        return;
+    }
+    gaps.push((lo, hi));
+    gaps.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(gaps.len());
+    for (s, e) in gaps.drain(..) {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1.saturating_add(1) {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    *gaps = merged;
+}
+
+/// Remove an inclusive fetched range `[done_lo, done_hi]` from `gaps`, splitting ranges if needed.
+pub fn resolve_history_gap(gaps: &mut Vec<(u32, u32)>, done_lo: u32, done_hi: u32) {
+    if done_lo > done_hi || gaps.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(gaps.len());
+    for (s, e) in gaps.drain(..) {
+        if done_hi < s || done_lo > e {
+            out.push((s, e));
+        } else {
+            if s < done_lo {
+                out.push((s, done_lo - 1));
+            }
+            if done_hi < e {
+                out.push((done_hi + 1, e));
+            }
+        }
+    }
+    *gaps = out;
+}
+
+/// Compute un-fetched inclusive sub-ranges within `req_lo..=req_hi` after receiving `got_lo..=got_hi`.
+pub fn compute_unfetched_gaps(
+    req_lo: u32,
+    req_hi: u32,
+    got_lo: Option<u32>,
+    got_hi: Option<u32>,
+) -> Vec<(u32, u32)> {
+    if req_lo > req_hi {
+        return Vec::new();
+    }
+    let (Some(glo), Some(ghi)) = (got_lo, got_hi) else {
+        return vec![(req_lo, req_hi)];
+    };
+    let clamped_lo = glo.max(req_lo);
+    let clamped_hi = ghi.min(req_hi);
+    if clamped_lo > clamped_hi {
+        return vec![(req_lo, req_hi)];
+    }
+    let mut missing = Vec::new();
+    if clamped_lo > req_lo {
+        missing.push((req_lo, clamped_lo - 1));
+    }
+    if clamped_hi < req_hi {
+        missing.push((clamped_hi + 1, req_hi));
+    }
+    missing
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

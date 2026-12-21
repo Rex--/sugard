@@ -1112,3 +1112,50 @@ fn test_load_jsonl_bridges_rotated_backup_when_current_has_old_backfill() {
     assert_eq!(dec20.first().unwrap().effective_utc(), "2026-12-20T14:00:00Z");
     assert_eq!(dec20.last().unwrap().effective_utc(), "2026-12-20T19:00:00Z");
 }
+
+#[test]
+fn test_pending_history_gap_coalescing_and_resolution() {
+    use sugard::storage::{add_history_gap, compute_unfetched_gaps, resolve_history_gap};
+
+    // Interrupted descending forward sync: requested 4590339..=4590644, received only 4590609..=4590644
+    let missing = compute_unfetched_gaps(4_590_339, 4_590_644, Some(4_590_609), Some(4_590_644));
+    assert_eq!(missing, vec![(4_590_339, 4_590_608)]);
+
+    // Partial sync missing both ends (e.g., max_entries cap + newer records)
+    let both = compute_unfetched_gaps(100, 300, Some(150), Some(250));
+    assert_eq!(both, vec![(100, 149), (251, 300)]);
+
+    // Complete sync yields no gaps
+    assert!(compute_unfetched_gaps(100, 200, Some(100), Some(200)).is_empty());
+    // Empty sync leaves entire requested range missing
+    assert_eq!(compute_unfetched_gaps(100, 200, None, None), vec![(100, 200)]);
+
+    // Coalescing overlapping and adjacent ranges
+    let mut gaps = Vec::new();
+    add_history_gap(&mut gaps, 200, 250);
+    add_history_gap(&mut gaps, 100, 150);
+    add_history_gap(&mut gaps, 151, 199); // bridges 100..=250
+    add_history_gap(&mut gaps, 300, 320);
+    add_history_gap(&mut gaps, 310, 350); // overlaps 300..=350
+    assert_eq!(gaps, vec![(100, 250), (300, 350)]);
+
+    // Draining a chunk from the middle splits; draining the ends trims cleanly
+    resolve_history_gap(&mut gaps, 180, 210);
+    assert_eq!(gaps, vec![(100, 179), (211, 250), (300, 350)]);
+    resolve_history_gap(&mut gaps, 300, 350);
+    assert_eq!(gaps, vec![(100, 179), (211, 250)]);
+    resolve_history_gap(&mut gaps, 100, 250);
+    assert!(gaps.is_empty());
+
+    // PumpState JSON round-trip omits empty pending_history_gaps and preserves non-empty
+    let p_empty = PumpState::default();
+    let j_empty = serde_json::to_string(&p_empty).unwrap();
+    assert!(!j_empty.contains("pending_history_gaps"));
+
+    let p_with_gap = PumpState {
+        pending_history_gaps: vec![(4_590_054, 4_590_074), (4_590_339, 4_590_608)],
+        ..Default::default()
+    };
+    let roundtrip: PumpState = serde_json::from_str(&serde_json::to_string(&p_with_gap).unwrap()).unwrap();
+    assert_eq!(roundtrip.pending_history_gaps, p_with_gap.pending_history_gaps);
+}

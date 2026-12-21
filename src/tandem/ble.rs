@@ -283,6 +283,10 @@ pub struct TandemHistorySync {
     pub boluses: Vec<BolusEvent>,
     pub first_seq: Option<u32>,
     pub last_seq: Option<u32>,
+    /// Inclusive sequence range that this forward sync intended to cover (used to record
+    /// un-fetched gaps if a BLE disconnect or `max_entries` cap cuts the sync short).
+    pub requested_lo_seq: Option<u32>,
+    pub requested_hi_seq: Option<u32>,
     pub min_pump_ts: Option<u32>,
     pub fetched_count: usize,
     pub sensor_kind: Option<&'static str>,
@@ -970,6 +974,8 @@ impl<'a> TandemSession<'a> {
             boluses,
             first_seq: min_seq,
             last_seq: max_seq,
+            requested_lo_seq: Some(newest_seq.saturating_sub(count as u32 - 1)),
+            requested_hi_seq: Some(newest_seq),
             min_pump_ts,
             fetched_count: got_records,
             sensor_kind,
@@ -993,21 +999,26 @@ impl<'a> TandemSession<'a> {
         let min_bound = hi_seq
             .saturating_sub(max_entries.saturating_sub(1))
             .max(status.first_seq);
-        let lo_seq = match since_seq {
+        let needed_lo = match since_seq {
             Some(prev) if prev >= hi_seq => {
                 return Ok(TandemHistorySync {
                     first_seq: Some(hi_seq),
                     last_seq: Some(hi_seq),
+                    requested_lo_seq: Some(hi_seq),
+                    requested_hi_seq: Some(hi_seq),
                     ..Default::default()
                 });
             }
-            Some(prev) => (prev + 1).max(min_bound),
+            Some(prev) => (prev + 1).max(status.first_seq),
             None => min_bound,
         };
+        let lo_seq = needed_lo.max(min_bound);
         if lo_seq > hi_seq {
             return Ok(TandemHistorySync {
                 first_seq: Some(hi_seq),
                 last_seq: Some(hi_seq),
+                requested_lo_seq: Some(hi_seq),
+                requested_hi_seq: Some(hi_seq),
                 ..Default::default()
             });
         }
@@ -1081,6 +1092,8 @@ impl<'a> TandemSession<'a> {
             boluses,
             first_seq: lowest_fetched,
             last_seq: highest_fetched,
+            requested_lo_seq: Some(needed_lo),
+            requested_hi_seq: Some(hi_seq),
             min_pump_ts,
             fetched_count: fetched_total,
             sensor_kind,

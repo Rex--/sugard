@@ -27,13 +27,34 @@ use sugard::dashboard::{
 use sugard::keks::KeksCertBundle;
 use sugard::protocol::{fmt_utc, parse_utc, G7GlucoseReading};
 use sugard::storage::{
-    default_data_dir, file_sig, is_health_stale, load_boluses, load_jsonl_readings, load_state,
-    merge_and_write_boluses, merge_and_write_jsonl, repack_boluses_by_size, repack_jsonl_by_size,
-    resolve_saved_sensor, state_path_in_dir, update_state, BackfillMode, BolusEvent, PairRequest,
+    add_history_gap, compute_unfetched_gaps, default_data_dir, file_sig, is_health_stale,
+    load_boluses, load_jsonl_readings, load_state, merge_and_write_boluses, merge_and_write_jsonl,
+    repack_boluses_by_size, repack_jsonl_by_size, resolve_history_gap, resolve_saved_sensor,
+    state_path_in_dir, update_state, BackfillMode, BolusEvent, PairRequest, PumpState,
     DEFAULT_LOG_BACKUPS, DEFAULT_LOG_MAX_BYTES, HEALTH_REFRESH_SECONDS, MAX_MEMORY_BOLUSES,
     MAX_MEMORY_READINGS,
 };
-use sugard::tandem::ble::{wait_for_tandem_pump, TandemSession};
+use sugard::tandem::ble::{wait_for_tandem_pump, TandemHistorySync, TandemSession};
+
+/// Update `last_history_seq` and record any un-fetched sub-ranges left behind by an
+/// interrupted or capped forward `HistoryLog` sync so they are automatically retried.
+fn record_forward_sync_gaps(p: &mut PumpState, sync: &TandemHistorySync) -> Vec<(u32, u32)> {
+    let mut added = Vec::new();
+    if let Some(ls) = sync.last_seq {
+        p.last_history_seq = Some(match p.last_history_seq {
+            Some(prev) => prev.max(ls),
+            None => ls,
+        });
+        if let (Some(req_lo), Some(req_hi)) = (sync.requested_lo_seq, sync.requested_hi_seq) {
+            for (glo, ghi) in compute_unfetched_gaps(req_lo, req_hi, sync.first_seq, sync.last_seq)
+            {
+                add_history_gap(&mut p.pending_history_gaps, glo, ghi);
+                added.push((glo, ghi));
+            }
+        }
+    }
+    added
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum DataSource {
@@ -505,7 +526,7 @@ async fn run_tandem_collector(
                 .and_then(|p| p.serial_num)
                 .is_none();
 
-        let (mut pump_time_s, mut pump_time_utc, hist_first_seq, mut hist_earliest_seq, mut reached_backfill_target) =
+        let (mut pump_time_s, mut pump_time_utc, hist_first_seq, mut hist_earliest_seq, mut pending_gaps, mut reached_backfill_target) =
             match sess.fetch_full_snapshot(state_path, need_ver).await {
                 Ok(snap) => {
                     let mut batch = Vec::new();
@@ -520,11 +541,34 @@ async fn run_tandem_collector(
                         cached_pump.as_ref().and_then(|p| p.earliest_history_seq);
                     let mut h_earliest_utc: Option<String> =
                         cached_pump.as_ref().and_then(|p| p.earliest_history_utc.clone());
+                    let mut h_pending_gaps: Vec<(u32, u32)> = cached_pump
+                        .as_ref()
+                        .map(|p| p.pending_history_gaps.clone())
+                        .unwrap_or_default();
 
                     if cli.backfill.is_enabled() {
                         if let Ok(h_status) = sess.query_history_log_status().await {
                             if h_status.num_entries > 0 && h_status.last_seq >= h_status.first_seq {
                                 h_first_seq = Some(h_status.first_seq);
+                                let before_len = h_pending_gaps.len();
+                                h_pending_gaps = h_pending_gaps
+                                    .into_iter()
+                                    .filter_map(|(lo, hi)| {
+                                        if hi < h_status.first_seq {
+                                            None
+                                        } else {
+                                            Some((lo.max(h_status.first_seq), hi))
+                                        }
+                                    })
+                                    .collect();
+                                if h_pending_gaps.len() != before_len {
+                                    let pruned = h_pending_gaps.clone();
+                                    let _ = update_state(state_path, |st| {
+                                        if let Some(ref mut p) = st.pump {
+                                            p.pending_history_gaps = pruned;
+                                        }
+                                    });
+                                }
                                 info!(
                                     "Pump HistoryLog holds {} entries (seq {}..={}; backfill={})",
                                     h_status.num_entries,
@@ -557,14 +601,11 @@ async fn run_tandem_collector(
                                         let age = snap.pump_time_s.saturating_sub(ts) as i64;
                                         fmt_utc(snap.pump_time_utc - chrono::Duration::seconds(age))
                                     });
+                                    let mut added_gaps = Vec::new();
                                     let _ = update_state(state_path, |st| {
                                         if let Some(ref mut p) = st.pump {
-                                            if let Some(ls) = sync.last_seq {
-                                                p.last_history_seq = Some(match p.last_history_seq {
-                                                    Some(prev) => prev.max(ls),
-                                                    None => ls,
-                                                });
-                                            }
+                                            added_gaps = record_forward_sync_gaps(p, &sync);
+                                            h_pending_gaps = p.pending_history_gaps.clone();
                                             if let Some(fs) = sync.first_seq {
                                                 let updated_earliest =
                                                     match p.earliest_history_seq {
@@ -587,6 +628,13 @@ async fn run_tandem_collector(
                                             }
                                         }
                                     });
+                                    if !added_gaps.is_empty() {
+                                        warn!(
+                                            "Queued {} interrupted Tandem HistoryLog gap(s) for retry: {:?}",
+                                            added_gaps.len(),
+                                            added_gaps
+                                        );
+                                    }
                                 }
                                 batch.extend(sync.readings);
                                 bolus_batch.extend(sync.boluses);
@@ -622,8 +670,8 @@ async fn run_tandem_collector(
                         (Some(f), Some(e)) => e <= f,
                         _ => false,
                     };
-                    let defer_rollover =
-                        cli.backfill.is_enabled() && !already_at_target && !backfill_done;
+                    let defer_rollover = cli.backfill.is_enabled()
+                        && (!h_pending_gaps.is_empty() || (!already_at_target && !backfill_done));
 
                     if let Some(ref r) = snap.reading {
                         batch.push(r.clone());
@@ -676,6 +724,7 @@ async fn run_tandem_collector(
                         snap.pump_time_utc,
                         h_first_seq,
                         h_earliest_seq,
+                        h_pending_gaps,
                         already_at_target,
                     )
                 }
@@ -699,6 +748,7 @@ async fn run_tandem_collector(
         let mut last_forward_sync = Instant::now();
         let mut deep_backfill_cgm = 0usize;
         let mut deep_backfill_boluses = 0usize;
+        let mut gap_empty_retries = 0u32;
         let mut pending = PendingHistoryBatch::new();
 
         loop {
@@ -716,6 +766,7 @@ async fn run_tandem_collector(
                 warn!("Tandem pump disconnected; reconnecting in 5s...");
                 break;
             }
+            let need_gap_fill = cli.backfill.is_enabled() && !pending_gaps.is_empty() && gap_empty_retries < 3;
             let need_deep_backfill = cli.backfill.is_enabled()
                 && !reached_backfill_target
                 && matches!((hist_first_seq, hist_earliest_seq), (Some(f), Some(e)) if e > f);
@@ -724,8 +775,7 @@ async fn run_tandem_collector(
                 _ => false,
             };
             let live_max_bytes = if cli.backfill.is_enabled()
-                && !reached_backfill_target
-                && !backfill_known_done
+                && ((need_gap_fill) || (!reached_backfill_target && !backfill_known_done))
             {
                 0
             } else {
@@ -733,7 +783,7 @@ async fn run_tandem_collector(
             };
             let next_periodic_wait = Duration::from_secs(60)
                 .saturating_sub(last_periodic.elapsed());
-            let tick_wait = if need_deep_backfill {
+            let tick_wait = if need_gap_fill || need_deep_backfill {
                 next_periodic_wait.min(Duration::from_millis(250))
             } else {
                 next_periodic_wait.max(Duration::from_secs(1))
@@ -874,15 +924,21 @@ async fn run_tandem_collector(
                                         .backfill_cgm_history(pump_time_s, pump_time_utc, prev_seq, 256)
                                         .await
                                     {
-                                        if let Some(ls) = sync.last_seq {
+                                        if sync.last_seq.is_some() {
+                                            let mut added_gaps = Vec::new();
                                             let _ = update_state(state_path, |st| {
                                                 if let Some(ref mut p) = st.pump {
-                                                    p.last_history_seq = Some(match p.last_history_seq {
-                                                        Some(prev) => prev.max(ls),
-                                                        None => ls,
-                                                    });
+                                                    added_gaps = record_forward_sync_gaps(p, &sync);
+                                                    pending_gaps = p.pending_history_gaps.clone();
                                                 }
                                             });
+                                            if !added_gaps.is_empty() {
+                                                warn!(
+                                                    "Queued {} interrupted Tandem HistoryLog gap(s) for retry: {:?}",
+                                                    added_gaps.len(),
+                                                    added_gaps
+                                                );
+                                            }
                                         }
                                         if !sync.readings.is_empty() {
                                             readings = merge_and_write_jsonl(
@@ -917,6 +973,71 @@ async fn run_tandem_collector(
                                     false,
                                 )?;
                                 warn!("Periodic Tandem poll failed ({}); reconnecting...", err);
+                                break;
+                            }
+                        }
+                    } else if need_gap_fill {
+                        // Drain newest pending gap first so recent holes on the trend graph fill immediately.
+                        let (gap_lo, gap_hi) = *pending_gaps.last().unwrap();
+                        let chunk_count = ((gap_hi - gap_lo + 1).min(128)) as u8;
+                        let expected_lo = gap_hi.saturating_sub(chunk_count as u32 - 1);
+                        match sess
+                            .fetch_history_log_chunk(pump_time_s, pump_time_utc, gap_hi, chunk_count)
+                            .await
+                        {
+                            Ok(part) => {
+                                if part.fetched_count == 0 {
+                                    gap_empty_retries += 1;
+                                    warn!(
+                                        "Empty HistoryLog gap chunk seq {}..={} (attempt {}/3)",
+                                        expected_lo, gap_hi, gap_empty_retries
+                                    );
+                                    continue;
+                                }
+                                gap_empty_retries = 0;
+                                let got_lo = part.first_seq.unwrap_or(expected_lo);
+                                let got_hi = part.last_seq.unwrap_or(gap_hi);
+                                if !part.readings.is_empty() {
+                                    readings = merge_and_write_jsonl(
+                                        Some(log_path),
+                                        &readings,
+                                        &part.readings,
+                                        live_max_bytes,
+                                        cli.log_backups,
+                                    )?;
+                                }
+                                if !part.boluses.is_empty() {
+                                    boluses = merge_and_write_boluses(
+                                        Some(boluses_path),
+                                        &boluses,
+                                        &part.boluses,
+                                        live_max_bytes,
+                                        cli.log_backups,
+                                    )?;
+                                }
+                                let got_cgm = part.readings.len();
+                                let got_bol = part.boluses.len();
+                                let _ = update_state(state_path, |st| {
+                                    if let Some(ref mut p) = st.pump {
+                                        resolve_history_gap(&mut p.pending_history_gaps, got_lo, got_hi);
+                                        pending_gaps = p.pending_history_gaps.clone();
+                                    }
+                                });
+                                info!(
+                                    "Filled Tandem HistoryLog gap seq {}..={}: {} CGM + {} bolus records ({} gap(s) left)",
+                                    got_lo,
+                                    got_hi,
+                                    got_cgm,
+                                    got_bol,
+                                    pending_gaps.len()
+                                );
+                                if pending_gaps.is_empty() && (reached_backfill_target || backfill_known_done) {
+                                    let _ = repack_jsonl_by_size(log_path, cli.log_max_bytes, cli.log_backups);
+                                    let _ = repack_boluses_by_size(boluses_path, cli.log_max_bytes, cli.log_backups);
+                                }
+                            }
+                            Err(err) => {
+                                warn!("Tandem HistoryLog gap fill paused at seq {}..={}: {}; reconnecting...", expected_lo, gap_hi, err);
                                 break;
                             }
                         }
