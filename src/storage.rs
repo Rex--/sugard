@@ -341,13 +341,26 @@ fn read_boluses_file(path: &Path, max_lines: Option<usize>) -> Vec<BolusEvent> {
     out
 }
 
-/// Load recent boluses from `path` (bridging `path.1` right after a log rollover).
+/// Load recent boluses from `path` (bridging `path.1` after a rollover or out-of-order backfill split).
 pub fn load_boluses(path: &Path, max_records: usize) -> Vec<BolusEvent> {
-    let current = read_boluses_file(path, Some(max_records));
+    let mut current = read_boluses_file(path, Some(max_records));
+    current.sort_by(|a, b| a.timestamp_utc.cmp(&b.timestamp_utc));
     let mut combined = current.clone();
-    if current.len() < 500 {
-        let prev_path = rotated_log_path(path, 1);
-        let prev_recs = read_boluses_file(&prev_path, Some(max_records.saturating_sub(current.len())));
+    let prev_path = rotated_log_path(path, 1);
+    let need_prev = if !prev_path.exists() {
+        false
+    } else if current.len() < max_records {
+        true
+    } else {
+        // Bridge `.1` too if its tail is newer than `current`'s oldest loaded entry
+        let cur_oldest = current.first().map(|b| b.timestamp_utc.as_str());
+        let prev_newest = read_boluses_file(&prev_path, Some(1))
+            .pop()
+            .map(|b| b.timestamp_utc);
+        matches!((cur_oldest, prev_newest.as_deref()), (Some(co), Some(pn)) if pn > co)
+    };
+    if need_prev {
+        let prev_recs = read_boluses_file(&prev_path, Some(max_records));
         if !prev_recs.is_empty() {
             let mut deduped = prev_recs;
             for rec in current {
@@ -962,7 +975,8 @@ pub fn sort_readings(readings: &mut [G7GlucoseReading]) {
     });
 }
 
-/// Load recent readings from `path` (and seamlessly prepend `path.1` right after a log rollover).
+/// Load recent readings from `path` (seamlessly bridging `path.1` after a log rollover
+/// or if `path.1` contains newer records than `path`'s oldest loaded entry).
 pub fn load_jsonl_readings(
     path: Option<&Path>,
     include_previous: bool,
@@ -971,19 +985,34 @@ pub fn load_jsonl_readings(
     let Some(p) = path else {
         return Vec::new();
     };
-    let current = read_jsonl_file(p, Some(max_records));
+    let mut current = read_jsonl_file(p, Some(max_records));
+    sort_readings(&mut current);
     let mut combined = current.clone();
-    if include_previous && current.len() < 500 {
+    if include_previous {
         let prev_path = rotated_log_path(p, 1);
-        let prev_recs = read_jsonl_file(&prev_path, Some(max_records.saturating_sub(current.len())));
-        if !prev_recs.is_empty() {
-            let mut deduped = prev_recs;
-            for rec in current {
-                if !is_duplicate_reading(&rec, &deduped) {
-                    deduped.push(rec);
+        let need_prev = if !prev_path.exists() {
+            false
+        } else if current.len() < max_records {
+            true
+        } else {
+            // Also bridge `.1` if its newest entry is newer than `current`'s oldest loaded entry
+            let cur_oldest = current.first().map(|r| r.effective_utc());
+            let prev_newest = read_jsonl_file(&prev_path, Some(1))
+                .pop()
+                .map(|r| r.effective_utc().to_string());
+            matches!((cur_oldest, prev_newest.as_deref()), (Some(co), Some(pn)) if pn > co)
+        };
+        if need_prev {
+            let prev_recs = read_jsonl_file(&prev_path, Some(max_records));
+            if !prev_recs.is_empty() {
+                let mut deduped = prev_recs;
+                for rec in current {
+                    if !is_duplicate_reading(&rec, &deduped) {
+                        deduped.push(rec);
+                    }
                 }
+                combined = deduped;
             }
-            combined = deduped;
         }
     }
     sort_readings(&mut combined);

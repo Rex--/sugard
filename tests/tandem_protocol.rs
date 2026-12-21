@@ -1035,3 +1035,80 @@ fn test_backfill_mode_parsing_and_source_resolution() {
     assert_eq!(BackfillMode::Disabled.g7_minutes(), 0);
     assert_eq!(BackfillMode::Disabled.tandem_limit_minutes(), Some(0));
 }
+
+#[test]
+fn test_load_jsonl_bridges_rotated_backup_when_current_has_old_backfill() {
+    use sugard::protocol::G7GlucoseReading;
+    use sugard::storage::{load_jsonl_readings, merge_and_write_jsonl, rotated_log_path};
+
+    let tmp = TempDir::new().unwrap();
+    let jp = tmp.path().join("glucose.jsonl");
+    let jp1 = rotated_log_path(&jp, 1);
+
+    // `.1` has 4 hours of recent readings (14:00..18:00Z)
+    let mut prev_batch = Vec::new();
+    for i in 0..48u32 {
+        let dt = Utc.with_ymd_and_hms(2026, 12, 20, 14, 0, 0).unwrap()
+            + chrono::Duration::minutes(i as i64 * 5);
+        prev_batch.push(G7GlucoseReading {
+            received_utc: dt.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            reading_utc: Some(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+            timestamp_s: 598_600_000 + i * 300,
+            reading_ts_s: Some(598_600_000 + i * 300),
+            sequence: Some(5000 + i),
+            glucose_mgdl: Some(120 + (i % 20) as u16),
+            state_code: 0x06,
+            source: "pump".into(),
+            sensor_address: Some("AA:BB:CC:DD:EE:FF".into()),
+            ..serde_json::from_str("{}").unwrap()
+        });
+    }
+    let _ = merge_and_write_jsonl(Some(&jp1), &[], &prev_batch, 0, 5).unwrap();
+
+    // Active `glucose.jsonl` has 600 old September backfill rows + 12 recent live rows (18:05..19:00Z)
+    let mut cur_batch = Vec::new();
+    for i in 0..600u32 {
+        let dt = Utc.with_ymd_and_hms(2026, 9, 16, 0, 0, 0).unwrap()
+            + chrono::Duration::minutes(i as i64 * 5);
+        cur_batch.push(G7GlucoseReading {
+            received_utc: dt.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            reading_utc: Some(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+            timestamp_s: 590_000_000 + i * 300,
+            reading_ts_s: Some(590_000_000 + i * 300),
+            sequence: Some(100 + i),
+            glucose_mgdl: Some(110),
+            state_code: 0x06,
+            source: "pump_history".into(),
+            sensor_address: Some("AA:BB:CC:DD:EE:FF".into()),
+            ..serde_json::from_str("{}").unwrap()
+        });
+    }
+    for i in 0..12u32 {
+        let dt = Utc.with_ymd_and_hms(2026, 12, 20, 18, 5, 0).unwrap()
+            + chrono::Duration::minutes(i as i64 * 5);
+        cur_batch.push(G7GlucoseReading {
+            received_utc: dt.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            reading_utc: Some(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+            timestamp_s: 598_614_700 + i * 300,
+            reading_ts_s: Some(598_614_700 + i * 300),
+            sequence: Some(6000 + i),
+            glucose_mgdl: Some(95),
+            state_code: 0x06,
+            source: "pump".into(),
+            sensor_address: Some("AA:BB:CC:DD:EE:FF".into()),
+            ..serde_json::from_str("{}").unwrap()
+        });
+    }
+    let _ = merge_and_write_jsonl(Some(&jp), &[], &cur_batch, 0, 5).unwrap();
+
+    // Even when max_records = 600 (so `current` is full at 600 rows!), `load_jsonl_readings`
+    // must detect `.1`'s newer timestamps and bridge all 60 Dec 20 readings seamlessly!
+    let loaded = load_jsonl_readings(Some(&jp), true, 600);
+    let dec20: Vec<_> = loaded
+        .iter()
+        .filter(|r| r.effective_utc() >= "2026-12-20T14:00:00Z")
+        .collect();
+    assert_eq!(dec20.len(), 60, "expected all 48 from .1 + 12 from current");
+    assert_eq!(dec20.first().unwrap().effective_utc(), "2026-12-20T14:00:00Z");
+    assert_eq!(dec20.last().unwrap().effective_utc(), "2026-12-20T19:00:00Z");
+}

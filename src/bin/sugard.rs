@@ -614,10 +614,16 @@ async fn run_tandem_collector(
                         None => false,
                     };
 
-                    let defer_rollover = cli.backfill.is_enabled()
-                        && !already_at_target
-                        && matches!((h_first_seq, h_earliest_seq), (Some(f), Some(e)) if e > f);
-                    let eff_max_bytes = if defer_rollover { 0 } else { cli.log_max_bytes };
+                    // Only allow rollover/repack once we KNOW backfill is disabled, reached its
+                    // lookback target, or walked all the way down to `h_first_seq`. If a transient
+                    // BLE disconnect prevented reading `h_first_seq`, defer rollover so we never
+                    // prematurely split the active log mid-backfill.
+                    let backfill_done = match (h_first_seq, h_earliest_seq) {
+                        (Some(f), Some(e)) => e <= f,
+                        _ => false,
+                    };
+                    let defer_rollover =
+                        cli.backfill.is_enabled() && !already_at_target && !backfill_done;
 
                     if let Some(ref r) = snap.reading {
                         batch.push(r.clone());
@@ -627,7 +633,7 @@ async fn run_tandem_collector(
                             Some(log_path),
                             &readings,
                             &batch,
-                            eff_max_bytes,
+                            0,
                             cli.log_backups,
                         )?;
                         if let Some(ref r) = snap.reading {
@@ -639,7 +645,7 @@ async fn run_tandem_collector(
                             Some(boluses_path),
                             &boluses,
                             &bolus_batch,
-                            eff_max_bytes,
+                            0,
                             cli.log_backups,
                         )?;
                     }
@@ -713,7 +719,14 @@ async fn run_tandem_collector(
             let need_deep_backfill = cli.backfill.is_enabled()
                 && !reached_backfill_target
                 && matches!((hist_first_seq, hist_earliest_seq), (Some(f), Some(e)) if e > f);
-            let live_max_bytes = if need_deep_backfill {
+            let backfill_known_done = match (hist_first_seq, hist_earliest_seq) {
+                (Some(f), Some(e)) => e <= f,
+                _ => false,
+            };
+            let live_max_bytes = if cli.backfill.is_enabled()
+                && !reached_backfill_target
+                && !backfill_known_done
+            {
                 0
             } else {
                 cli.log_max_bytes
