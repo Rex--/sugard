@@ -25,7 +25,7 @@ use crate::devices::CancelToken;
 use crate::domain::pump::BolusEvent;
 use crate::domain::source::SourceKind;
 use crate::protocol::G7GlucoseReading;
-use crate::store::StateStore;
+use crate::store::SugarDb;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -147,7 +147,7 @@ pub struct IpcServer {
 impl IpcServer {
     pub fn bind_and_spawn(
         socket_path: PathBuf,
-        store: StateStore,
+        db: SugarDb,
         cmd_tx: mpsc::Sender<ControlCommand>,
         shutdown: CancelToken,
     ) -> io::Result<Self> {
@@ -177,7 +177,7 @@ impl IpcServer {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _)) => {
-                                let st = store.clone();
+                                let st = db.clone();
                                 let ctx = cmd_tx.clone();
                                 let rx = tx_clone.subscribe();
                                 let tok = shutdown.clone();
@@ -220,7 +220,7 @@ impl Drop for IpcServer {
 
 async fn handle_client(
     stream: UnixStream,
-    store: StateStore,
+    db: SugarDb,
     cmd_tx: mpsc::Sender<ControlCommand>,
     mut event_rx: broadcast::Receiver<IpcEvent>,
     shutdown: CancelToken,
@@ -246,16 +246,18 @@ async fn handle_client(
 
     match req {
         IpcRequest::Status => {
-            let live = store.load_live();
+            let active_sources = db.active_sources().unwrap_or_default();
+            let link_statuses = db.link_statuses().unwrap_or_default();
+            let pump = db.latest_pump_state(None).ok().flatten();
             let resp = IpcResponse {
                 ok: true,
                 message: None,
                 status: Some(IpcStatusSnapshot {
-                    active_sources: live.active_sources,
-                    link_statuses: live.link_statuses,
-                    iob_units: live.pump.as_ref().and_then(|p| p.iob_units),
-                    battery_pct: live.pump.as_ref().and_then(|p| p.battery_pct),
-                    updated_utc: live.updated_utc,
+                    active_sources,
+                    link_statuses,
+                    iob_units: pump.as_ref().and_then(|p| p.iob_units),
+                    battery_pct: pump.as_ref().and_then(|p| p.battery_pct),
+                    updated_utc: pump.and_then(|p| p.updated_utc),
                 }),
             };
             write_json_line(&mut writer, &resp).await?;

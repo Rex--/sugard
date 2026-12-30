@@ -23,6 +23,29 @@ pub fn add_history_gap(gaps: &mut Vec<(u32, u32)>, lo: u32, hi: u32) {
     *gaps = merged;
 }
 
+/// Coalesce an arbitrary list of inclusive `[lo, hi]` sequence ranges into sorted disjoint ranges.
+pub fn merge_ranges(ranges: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    for &(lo, hi) in ranges {
+        if lo <= hi {
+            add_history_gap(&mut out, lo, hi);
+        }
+    }
+    out
+}
+
+/// Return all inclusive sub-ranges within `[lo, hi]` not covered by any range in `fetched`.
+pub fn missing_ranges_in(lo: u32, hi: u32, fetched: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    if lo > hi {
+        return Vec::new();
+    }
+    let mut missing = vec![(lo, hi)];
+    for &(flo, fhi) in fetched {
+        resolve_history_gap(&mut missing, flo, fhi);
+    }
+    missing
+}
+
 /// Remove an inclusive fetched range `[done_lo, done_hi]` from `gaps`, splitting ranges if needed.
 pub fn resolve_history_gap(gaps: &mut Vec<(u32, u32)>, done_lo: u32, done_hi: u32) {
     if done_lo > done_hi || gaps.is_empty() {

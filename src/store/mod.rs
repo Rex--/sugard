@@ -1,13 +1,14 @@
-//! Persistence adapters: paths, advisory `flock`, split `StateStore`, and indexed `LogStore`.
+//! Persistence adapters: paths, advisory `flock`, secret-only `CredentialsStore`, and SQLite `SugarDb`.
 
+pub mod credentials;
 pub mod lock;
-pub mod log;
 pub mod paths;
-pub mod state;
+pub mod sqlite;
 
+pub use credentials::{CredentialsFile, CredentialsStore, SensorCredentials};
 pub use lock::{is_lock_held, with_path_lock, FileLock};
-pub use log::{BolusLogStore, GlucoseLogStore, RolloverHold};
 pub use paths::SugarPaths;
-pub use state::{
-    load_bar_state, CredentialsFile, DevicesFile, LiveFile, SensorCredentials, StateStore,
+pub use sqlite::{
+    denormalize_source, normalize_source, DbError, DbResult, ExportFormat, ExportKind, SugarDb,
+    TelemetryExportRow, SCHEMA_VERSION,
 };

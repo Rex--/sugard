@@ -12,8 +12,6 @@ pub struct RuntimeConfig {
     pub adapter_path: String,
     pub paths: SugarPaths,
     pub backfill: BackfillMode,
-    pub log_max_bytes: u64,
-    pub log_backups: usize,
     pub scan_timeout: Duration,
     pub force_fresh: bool,
     pub refresh_info: bool,

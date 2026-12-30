@@ -20,7 +20,7 @@ use crate::devices::{
 };
 use crate::domain::source::{ReadingOrigin, SourceKind};
 use crate::keks::KeksCertBundle;
-use crate::storage::{is_health_stale, resolve_saved_sensor, HEALTH_REFRESH_SECONDS};
+use crate::storage::{is_health_stale, resolve_saved_sensor, G7State, HEALTH_REFRESH_SECONDS};
 
 pub struct G7Driver {
     pub certs: KeksCertBundle,
@@ -44,11 +44,26 @@ impl Source for G7Driver {
         mut commands: mpsc::Receiver<SourceCommand>,
         shutdown: CancelToken,
     ) -> Result<(), SourceError> {
-        let state_path = ctx.state_store.paths.state_json.clone();
-        let st_init = ctx.state_store.load_merged();
+        let sensors_init = ctx.db.all_sensors().unwrap_or_default();
+        let active_init = ctx.db.get_active_sensor().ok().flatten();
+        let pr_init = ctx.db.load_pair_request().ok().flatten();
+        let st_init = G7State {
+            sensors: sensors_init,
+            active_sensor: active_init,
+            pair_request: pr_init,
+            ..Default::default()
+        };
+        let creds_init = ctx.credentials.load();
+        let code_override_eff = ctx.code_override.clone().or_else(|| {
+            st_init
+                .active_sensor
+                .as_deref()
+                .and_then(|a| creds_init.sensors.get(&a.to_uppercase()))
+                .and_then(|c| c.code.clone())
+        });
         let (code_opt, mut target_name, mut target_addr) = resolve_saved_sensor(
             &st_init,
-            ctx.code_override.as_deref(),
+            code_override_eff.as_deref(),
             ctx.name_override.as_deref(),
             ctx.addr_override.as_deref(),
         );
@@ -126,15 +141,18 @@ impl Source for G7Driver {
                 }
             }
 
-            let st_now = ctx.state_store.load_merged();
+            let creds_now = ctx.credentials.load();
+            let has_saved_key = target_addr
+                .as_deref()
+                .and_then(|a| creds_now.sensors.get(&a.to_uppercase()))
+                .and_then(|c| c.saved_key.as_deref())
+                .is_some();
             let sensor_entry = target_addr
                 .as_deref()
-                .and_then(|a| st_now.sensors.get(&a.to_uppercase()))
-                .cloned()
+                .and_then(|a| ctx.db.load_sensor_state(a).ok().flatten())
                 .unwrap_or_default();
 
-            let paired_dev = if !pairing.active && !force_fresh && sensor_entry.saved_key.is_some()
-            {
+            let paired_dev = if !pairing.active && !force_fresh && has_saved_key {
                 if let Some(ref addr) = target_addr {
                     lookup_paired_bluez_device(ctx.adapter.conn(), addr)
                         .await
@@ -165,7 +183,8 @@ impl Source for G7Driver {
                     let opts = ReadSessionOptions {
                         code: &code,
                         certs: &self.certs,
-                        state_path: &state_path,
+                        db: &ctx.db,
+                        credentials: &ctx.credentials,
                         force_fresh: false,
                         backfill_minutes: ctx.backfill.g7_minutes(),
                         logged_readings: &logged_snapshot,
@@ -301,7 +320,8 @@ impl Source for G7Driver {
                 let opts = ReadSessionOptions {
                     code: &code,
                     certs: &self.certs,
-                    state_path: &state_path,
+                    db: &ctx.db,
+                    credentials: &ctx.credentials,
                     force_fresh,
                     backfill_minutes: ctx.backfill.g7_minutes(),
                     logged_readings: &logged_snapshot,

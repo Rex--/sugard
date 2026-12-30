@@ -14,7 +14,7 @@ use crate::domain::sensor::SensorInfoPatch;
 use crate::domain::source::{ReadingOrigin, SourceKind};
 use crate::protocol::G7GlucoseReading;
 use crate::storage::BackfillMode;
-use crate::store::StateStore;
+use crate::store::{CredentialsStore, SugarDb};
 use crate::transport::bluez::AdapterCoordinator;
 
 /// Lightweight cancellation token built on `tokio::sync::watch` (zero extra dependencies).
@@ -129,9 +129,7 @@ pub enum PairingProgress {
 #[derive(Debug, Clone)]
 pub enum HistoryCursorUpdate {
     Tandem {
-        last_seq: Option<u32>,
-        earliest_seq: Option<u32>,
-        earliest_utc: Option<String>,
+        fetched_ranges: Vec<(u32, u32)>,
         pending_gaps: Option<Vec<(u32, u32)>>,
         sensor_kind: Option<String>,
     },
@@ -154,6 +152,15 @@ pub enum SourceEvent {
         source: SourceKind,
         address: String,
         patch: SensorInfoPatch,
+    },
+    /// Atomic batch commit for Tandem `HistoryLog` chunks (readings + boluses + ranges + gaps).
+    HistoryBatch {
+        source: SourceKind,
+        readings: Vec<G7GlucoseReading>,
+        boluses: Vec<BolusEvent>,
+        fetched_ranges: Vec<(u32, u32)>,
+        pending_gaps: Option<Vec<(u32, u32)>>,
+        sensor_kind: Option<String>,
     },
     HistoryCursor(HistoryCursorUpdate),
     Link {
@@ -200,7 +207,8 @@ pub enum SourceCommand {
 #[derive(Clone)]
 pub struct SourceCtx {
     pub adapter: Arc<AdapterCoordinator>,
-    pub state_store: StateStore,
+    pub db: SugarDb,
+    pub credentials: CredentialsStore,
     pub backfill: BackfillMode,
     pub scan_timeout: Duration,
     pub force_fresh: bool,

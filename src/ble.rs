@@ -7,7 +7,6 @@
 //! - Strictly read-only Dexcom G7 GATT commands (`0x4E`, `0x59`, `0x4A`, `0x52`, `0x22`, `0x32`) on Smartphone slot `0x02`
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, Utc};
@@ -28,8 +27,8 @@ use crate::protocol::{
     G7ExtendedVersionInfo, G7GlucoseReading, G7VersionInfo, BACKFILL_OPCODE, BATTERY_OPCODE,
     CAL_BOUNDS_OPCODE, GLUCOSE_OPCODE, VERSION_EXT_OPCODE, VERSION_OPCODE,
 };
-use crate::storage::{find_backfill_gap, logged_timestamps_for_sensor};
-use crate::store::StateStore;
+use crate::domain::sensor::SensorInfoPatch;
+use crate::store::{CredentialsStore, SugarDb};
 
 pub const AGENT_PATH: &str = "/org/sugard/agent";
 pub const DEFAULT_ADAPTER_PATH: &str = "/org/bluez/hci0";
@@ -85,7 +84,8 @@ pub struct SessionResult {
 pub struct ReadSessionOptions<'a> {
     pub code: &'a str,
     pub certs: &'a KeksCertBundle,
-    pub state_path: &'a Path,
+    pub db: &'a SugarDb,
+    pub credentials: &'a CredentialsStore,
     pub force_fresh: bool,
     pub backfill_minutes: u32,
     pub logged_readings: &'a [G7GlucoseReading],
@@ -756,16 +756,20 @@ pub async fn read_once_from_device(
     opts: &ReadSessionOptions<'_>,
 ) -> Result<SessionResult, BleError> {
     let dev_addr = device.address.to_uppercase();
-    let store = StateStore::from_state_path(opts.state_path);
-    let state = store.load_merged();
-    let sensor_entry = state.sensors.get(&dev_addr).cloned().unwrap_or_default();
+    let creds = opts.credentials.load();
+    let saved_cred = creds.sensors.get(&dev_addr);
+    let sensor_entry = opts
+        .db
+        .load_sensor_state(&dev_addr)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
 
     let saved_key: Option<[u8; 16]> = if opts.force_fresh {
         None
     } else {
-        sensor_entry
-            .saved_key
-            .as_deref()
+        saved_cred
+            .and_then(|c| c.saved_key.as_deref())
             .and_then(|h| hex::decode(h).ok())
             .and_then(|b| b.try_into().ok())
     };
@@ -904,7 +908,7 @@ pub async fn read_once_from_device(
                               ext: Option<&G7ExtendedVersionInfo>,
                               bat: Option<&G7BatteryStatus>,
                               cal: Option<&G7CalibrationBounds>| {
-            if let Err(err) = store.update_credentials(|c| {
+            if let Err(err) = opts.credentials.update(|c| {
                 let cred = c.sensors.entry(dev_addr.clone()).or_default();
                 cred.code = Some(opts.code.to_string());
                 if let Some(k) = session_key {
@@ -913,35 +917,23 @@ pub async fn read_once_from_device(
             }) {
                 warn!("Failed to save sensor credentials: {}", err);
             }
-            if let Err(err) = store.update_devices(|d| {
-                d.active_sources
-                    .insert(crate::domain::source::SourceKind::G7);
-                let entry = d.sensors.entry(dev_addr.clone()).or_default();
-                if let Some(ref nm) = device.name {
-                    entry.name = Some(nm.clone());
-                }
-                entry.code = Some(opts.code.to_string());
-                if let Some(v) = ver {
-                    entry.version = Some(v.clone());
-                }
-                if let Some(v) = ext {
-                    entry.version_ext = Some(v.clone());
-                }
-                if let Some(v) = bat {
-                    entry.battery = Some(v.clone());
-                }
-                if let Some(v) = cal {
-                    entry.calibration = Some(v.clone());
-                }
-                entry.updated_utc = Some(fmt_utc(Utc::now()));
-            }) {
+            let patch = SensorInfoPatch {
+                name: device.name.clone(),
+                code: Some(opts.code.to_string()),
+                version: ver.cloned(),
+                version_ext: ext.cloned(),
+                battery: bat.cloned(),
+                calibration: cal.cloned(),
+                updated_utc: Some(fmt_utc(Utc::now())),
+            };
+            if let Err(err) = opts.db.apply_sensor_patch(&dev_addr, &patch) {
                 warn!("Failed to save sensor metadata: {}", err);
             }
         };
 
         let clear_persisted_key = || {
             let mut cleared = false;
-            let _ = store.update_credentials(|c| {
+            let _ = opts.credentials.update(|c| {
                 if let Some(cred) = c.sensors.get_mut(&dev_addr) {
                     if cred.saved_key.take().is_some() {
                         cleared = true;
@@ -1108,7 +1100,11 @@ pub async fn read_once_from_device(
         reading.sensor_address = Some(dev_addr.clone());
         let activation_utc = now_dt - ChronoDuration::seconds(reading.timestamp_s as i64);
         let reading_ts = reading.reading_ts_s.unwrap_or(reading.timestamp_s);
-        let sensor_logged_ts = logged_timestamps_for_sensor(opts.logged_readings, &dev_addr, activation_utc);
+        let sensor_logged_ts = crate::storage::logged_timestamps_for_sensor(
+            opts.logged_readings,
+            &dev_addr,
+            activation_utc,
+        );
         res.reading = Some(reading);
 
         // 2. Secondary commands (never fail the session if the sensor sleeps early):
@@ -1118,7 +1114,7 @@ pub async fn read_once_from_device(
                 if let Some(ref bf_path) = backfill_path {
                     let end_s = reading_ts.saturating_sub(60);
                     let min_start_s = end_s.saturating_sub(opts.backfill_minutes.saturating_mul(60));
-                    if let Some(gap) = find_backfill_gap(
+                    if let Some(gap) = crate::storage::find_backfill_gap(
                         &sensor_logged_ts,
                         min_start_s,
                         end_s,

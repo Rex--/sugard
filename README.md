@@ -7,15 +7,13 @@
   - **Tandem t:slim X2 / Mobi (`--source tandem`, default):** Strictly read-only (enforced via `GattLink` writable characteristic allowlist: `AUTHORIZATION`, `CURRENT_STATUS`, `QUALIFYING_EVENTS`, `HISTORY_LOG` — writes to `CONTROL` or `CONTROL_STREAM` are rejected by construction). Works with **Dexcom G7**, **FreeStyle Libre 3 / 3 Plus**, **Libre 2**, and **Dexcom G6** paired to the pump, and collects live CGM, IOB, basal rate, Control-IQ mode, cartridge insulin, pump battery, exact CGM sensor time remaining (`CGMStatusC`), and full pump `HistoryLog` CGM + bolus backfill.
   - **Dexcom G7 direct (`--source g7`):** Smartphone slot (`0x02`) read-only GATT (`0x4E` live glucose, `0x59` gap-healing backfill, `0x4A`/`0x52` firmware/session info, `0x22` battery, `0x32` calibration bounds) so an insulin pump on the Medical Device slot is never disrupted.
   - **Concurrent multi-source (`--source tandem,g7` or `--source all`):** Shared `AdapterCoordinator` coordinates a single `BluezPairingAgent`, refcounted LE discovery, and serialized `Pair()` across both drivers, with cross-source ±30 s deduplication into one chronological log.
-- **Persistent, split-by-volatility state & rolled JSONL logs in `~/.sugar/`** (override with `SUGAR_DATA_DIR` or explicit flags):
-  - `credentials.json` (`0600`) — pairing codes, Tandem `derived_secret`, and G7 `saved_key` (never rewritten on hot telemetry updates).
-  - `devices.json` — `active_sources`, sensor metadata, Tandem history cursors, and pending gap ranges.
-  - `live.json` — volatile pump telemetry and per-source link statuses (read first by `sugarbar`).
-  - `state.json` (`0600`) — backward-compatible merged view (automatically migrates legacy `state.json` / `g7_state.json`); all cross-process writes are guarded by advisory `flock`.
+- **Minimal 3NF SQLite storage (WAL mode) in `~/.sugar/`** (override with `SUGAR_DATA_DIR`, `SUGAR_DB`, or explicit flags):
+  - `sugar.db` (`0600`, WAL mode, `PRAGMA user_version = 1`) — normalized schema storing `readings`, `boluses`, change-only `pump_telemetry`, `sensor_sessions` (shared wear-session metadata linked via `session_id`), `pump_info`, `fetched_seq_ranges`, `pending_history_gaps`, `active_sources`, `link_status`, and `meta` (freshness epochs, `daemon_pid`, `active_sensor`, `pair_request`). Computed values (`glucose_mmol`, `age_s`, `state_name`, `effective_utc`, `cgm_session_remaining_s`, `cgm_grace_period`, `last_bolus_*`) are derived on read, and `raw_hex` is omitted.
+  - `credentials.json` (`0600`) — pairing codes, Tandem `derived_secret`, and G7 `saved_key` kept strictly outside SQLite.
   - `daemon.lock` — exclusive `flock` held for the daemon lifetime (crash-safe liveness detection).
   - `control/` — atomic JSON command queue fallback for `pair` / `--cancel` when the Unix socket isn't used.
   - `certs.json` (`0600`) — Dexcom KEKS certificate bundle (only required for `--source g7`).
-  - `logs/glucose.jsonl` & `logs/boluses.jsonl` — chronologically sorted logs with O(1) hash-indexed cross-source deduplication, size-based log rolling (default `10 MiB`, `100` backups — ~1 GiB total), RAII rollover holds during deep pump backfill, and `.1` continuity bridging.
+  - One-time migration from legacy JSONL/JSON files is provided as a standalone, non-destructive Python script: [scripts/migrate_to_sqlite.py](scripts/migrate_to_sqlite.py).
 - **Local Unix-socket JSON-lines IPC** (`$XDG_RUNTIME_DIR/sugard.sock`, fallback `<data-dir>/sugard.sock`): supports `status`, `pair_g7`, `cancel_pair`, `refresh_info`, and streaming `subscribe` events.
 
 ![sugard dashboard](docs/dashboard.png)
@@ -31,7 +29,7 @@
 - **`src/` (root `sugard` crate):**
   - `transport/` — `Link` trait, `FakeLink`, `GattLink` (writable characteristic allowlist), and `AdapterCoordinator` (shared `BluezPairingAgent`, refcounted LE discovery hub, serialized `Pair()` gate).
   - `devices/` — `Source` trait, `TandemDriver` + pure `HistoryScheduler`, `G7Driver` + pure `WakeScheduler` & `PairingController`.
-  - `store/` — `SugarPaths`, `FileLock` (`flock`), split `StateStore` (with compatible `state.json` view), and indexed `GlucoseLogStore` / `BolusLogStore` with RAII `RolloverHold`.
+  - `store/` — `SugarPaths`, `FileLock` (`flock`), secret-only `CredentialsStore`, and WAL-mode SQLite `SugarDb`.
   - `app/` — `Runtime` (single-writer event loop supervising 1..N sources), `control/` file queue, Unix-socket `ipc` server/client, and extensible `sinks/` (`LinePrinterSink`, `LiveDashboardSink`, `IpcBroadcastSink`, `AlertEngineSink`, `NightscoutSink`, `CompositeSink`).
   - `ui/` — terminal `dashboard` and `bar` widget formatters.
 
@@ -73,7 +71,7 @@ The dashboard adapts automatically to terminal size and active device:
 ### Tandem t:slim X2 / Mobi Setup
 
 1. On the pump, open **Options → Device Settings → Bluetooth Settings → Pair Device** to display the 6-digit code.
-2. Pair once (caches the EC-JPAKE `derived_secret` in `~/.sugar/state.json` for fast `<1s` reconnects):
+2. Pair once (caches the EC-JPAKE `derived_secret` in `~/.sugar/credentials.json` for fast `<1s` reconnects):
    ```bash
    ./target/release/sugard pair <6_DIGIT_CODE>
    ```
@@ -82,7 +80,7 @@ The dashboard adapts automatically to terminal size and active device:
    ./target/release/sugard --source tandem --daemon
    ```
    - Subscribes to live `QUALIFYING_EVENTS` for immediate glucose, IOB, basal, and bolus updates, with a 60s safety refresh and 5-minute forward `HistoryLog` catch-up.
-   - Quietly backfills the pump's entire stored `HistoryLog` (both CGM readings and completed boluses) in resumable 128-entry chunks in the background without delaying live updates, then repacks logs cleanly into `<= 10 MiB` chronological files.
+   - Quietly backfills the pump's entire stored `HistoryLog` (both CGM readings and completed boluses) atomically into `sugar.db` in resumable chunks in the background without delaying live updates.
 
 ### Direct Dexcom G7 Setup & Live Sensor Swap
 
@@ -128,27 +126,41 @@ echo '{"cmd":"subscribe"}' | socat - UNIX-CONNECT:"${XDG_RUNTIME_DIR:-$HOME/.sug
 |---|---|---|
 | `--source <SPEC>` | `all` | BLE backend(s): `tandem`, `g7`, `tandem,g7`, or `all` |
 | `--adapter <PATH>` | `/org/bluez/hci0` | BlueZ adapter D-Bus object path (env: `SUGAR_ADAPTER`) |
-| `--daemon` | off | Run headless BLE collector continuously logging to JSONL |
+| `--daemon` | off | Run headless BLE collector continuously logging to `sugar.db` |
 | `--once` | off | Connect over BLE, fetch one snapshot/reading, and exit |
-| `--watch` | default | Read-only live dashboard watching JSONL + state files |
-| `--snapshot` | off | Print a single dashboard frame from cached data and exit |
+| `--watch` | default | Read-only live dashboard watching `sugar.db` via `PRAGMA data_version` |
+| `--snapshot` | off | Print a single dashboard frame from `sugar.db` and exit |
 | `--dashboard` | off | Show live terminal dashboard alongside `--daemon` / `--once` |
 | `--backfill <VAL>` | `all` | Backfill window: `all`/`max` (full source history: entire pump `HistoryLog` for Tandem, 24h buffer for G7), `0`/`off` to disable, or a duration (`1440`, `24h`, `7d`) |
 | `--mgdl` / `--mmol` | `--mgdl` | Display glucose in mg/dL or mmol/L |
 | `--code <CODE>` | — | Pairing code (env: `SUGAR_CODE`; optional once cached) |
-| `--data-dir <DIR>` | `~/.sugar` | Base data directory for `state.json`, `certs.json`, and `logs/` (env: `SUGAR_DATA_DIR`) |
-| `--log-dir <DIR>` | `<data-dir>/logs` | Directory for rolled JSONL logs (`glucose.jsonl`, `boluses.jsonl`) (env: `SUGAR_LOG_DIR`) |
-| `--state <PATH>` | `<data-dir>/state.json` | Persistent state & auth cache path (env: `SUGAR_STATE`) |
+| `--data-dir <DIR>` | `~/.sugar` | Base data directory for `sugar.db`, `credentials.json`, and `certs.json` (env: `SUGAR_DATA_DIR`) |
+| `--db <PATH>` | `<data-dir>/sugar.db` | SQLite database path (env: `SUGAR_DB`) |
 | `--certs <PATH>` | `<data-dir>/certs.json` | Dexcom G7 KEKS certs bundle (env: `SUGAR_CERTS`; `--source g7` only) |
-| `--log-max-bytes <N>` | `10485760` (10 MiB) | Roll log files at this size (`0` to disable) |
-| `--log-backups <N>` | `100` | Number of rotated `.1`..`.N` backups to retain (~1 GiB total) |
 | `-v`, `--verbose` | off | Enable debug protocol logging |
+
+### Exporting & Legacy Migration
+
+Export data from `sugar.db` to JSONL or CSV on stdout:
+
+```bash
+sugard export --what readings --format jsonl --since 24h
+sugard export --what boluses --format csv --since 7d
+sugard export --what telemetry --format csv
+```
+
+One-time, non-destructive import from legacy `~/.sugar/logs/*.jsonl*` + `devices.json` / `live.json` / `state.json` (stdlib Python 3, leaves legacy files untouched):
+
+```bash
+python3 scripts/migrate_to_sqlite.py --dry-run
+python3 scripts/migrate_to_sqlite.py
+```
 
 ---
 
 ## `sugarbar` Usage
 
-`sugarbar` reads the tail of `~/.sugar/logs/glucose.jsonl` (bridging `.1` across rollovers) and pump IOB from `~/.sugar/live.json` (falling back to `~/.sugar/state.json`) in ~1 ms.
+`sugarbar` opens `~/.sugar/sugar.db` strictly read-only (`SQLITE_OPEN_READ_ONLY`) in WAL mode to read the latest reading, active source, sensor type, and pump IOB in ~1 ms.
 
 ### Display Modes (`--show`)
 
@@ -176,11 +188,10 @@ In `--show all` mode, IOB is automatically omitted when connected to a direct De
 | `--show <all\|cgm\|iob>` | `all` | Fields to display (CGM + IOB, CGM only, or IOB only) |
 | `--format <FMT>` | `plain` | `polybar`, `plain`, `i3blocks`, `i3status-rust`, `i3bar-json` |
 | `--mgdl` / `--mmol` | `--mgdl` | Glucose units |
-| `--stale-minutes <MIN>` | `5.5` | CGM staleness threshold (`0` disables both CGM & IOB staleness) |
+| `--stale-minutes <MIN>` | auto (`1.5` Libre 3+, `5.5` G7) | CGM staleness threshold (`0` disables both CGM & IOB staleness) |
 | `--iob-stale-minutes <MIN>` | `2.5` | Pump IOB staleness threshold (`0` disables IOB staleness) |
-| `--data-dir <DIR>` | `~/.sugar` | Base data directory for `state.json` and `logs/` (env: `SUGAR_DATA_DIR`) |
-| `--log-dir <DIR>` | `<data-dir>/logs` | Directory for JSONL logs (env: `SUGAR_LOG_DIR`) |
-| `--state <PATH>` | `<data-dir>/state.json` | State cache path for pump IOB (env: `SUGAR_STATE`) |
+| `--data-dir <DIR>` | `~/.sugar` | Base data directory for `sugar.db` (env: `SUGAR_DATA_DIR`) |
+| `--db <PATH>` | `<data-dir>/sugar.db` | SQLite database path (env: `SUGAR_DB`) |
 | `--wrap-i3status` | off | Wrap `i3status` JSON stream and prepend the `sugarbar` block |
 | `--i3status-config <PATH>` | — | Optional config passed to `i3status -c` with `--wrap-i3status` |
 

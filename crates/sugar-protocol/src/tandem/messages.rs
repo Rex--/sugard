@@ -884,11 +884,13 @@ pub fn parse_cgm_history_log_record(raw: &[u8; 26]) -> Option<TandemCgmHistoryEn
                 None
             };
             // Rate in 0.1 mg/dL/min (same scale as Dexcom G7 in Tandem logs, e.g. 13 = +1.3 mg/dL/min)
-            let trend_mgdl_min = if rate_raw != i16::MAX && rate_raw != 0x7F {
-                Some(round1(rate_raw as f64 / 10.0))
-            } else {
-                None
-            };
+            // Tandem writes i16::MIN (-32768) / i16::MAX (32767) / 0x7F when trend rate is unavailable.
+            let trend_mgdl_min =
+                if rate_raw != i16::MIN && rate_raw != i16::MAX && rate_raw != 0x7F {
+                    Some(round1(rate_raw as f64 / 10.0))
+                } else {
+                    None
+                };
             Some(TandemCgmHistoryEntry {
                 type_id,
                 sensor_kind: if type_id == HL_TYPE_CGM_FSL3 {

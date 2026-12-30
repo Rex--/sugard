@@ -23,7 +23,7 @@ use sugard::protocol::tandem::messages::{
 };
 use sugard::protocol::tandem::CURRENT_STATUS_CHAR_UUID;
 use sugard::protocol::G7GlucoseReading;
-use sugard::store::{StateStore, SugarPaths};
+use sugard::store::{SugarDb, SugarPaths};
 use sugard::transport::bluez::TANDEM_LINK_SPEC;
 use sugard::transport::{FakeLink, Link, TransportError};
 
@@ -56,21 +56,20 @@ fn reading(utc: &str, mgdl: u16, arrow: &str) -> G7GlucoseReading {
 async fn ipc_unix_socket_status_commands_and_subscribe_stream() {
     let dir = TempDir::new().unwrap();
     let paths = SugarPaths::from_data_dir(dir.path());
-    let store = StateStore::new(paths.clone());
-    store
-        .apply_pump_patch(&PumpTelemetryPatch {
-            name: Some("tslim X2".into()),
-            iob_units: Some(1.60),
-            battery_pct: Some(77),
-            updated_utc: Some("2026-12-21T12:00:00Z".into()),
-            ..Default::default()
-        })
-        .unwrap();
+    let db = SugarDb::open(&paths.sugar_db).unwrap();
+    db.record_pump_telemetry(&PumpTelemetryPatch {
+        name: Some("tslim X2".into()),
+        iob_units: Some(1.60),
+        battery_pct: Some(77),
+        updated_utc: Some("2026-12-21T12:00:00Z".into()),
+        ..Default::default()
+    })
+    .unwrap();
 
     let sock_path = dir.path().join("sugard.sock");
     let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
     let shutdown = CancelToken::new();
-    let server = IpcServer::bind_and_spawn(sock_path.clone(), store, cmd_tx, shutdown.clone()).unwrap();
+    let server = IpcServer::bind_and_spawn(sock_path.clone(), db, cmd_tx, shutdown.clone()).unwrap();
 
     // 1. status query
     let resp = send_ipc_request(&sock_path, &IpcRequest::Status).await.unwrap();

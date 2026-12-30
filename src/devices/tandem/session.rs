@@ -6,7 +6,6 @@
 //! - Never opens or writes to `CONTROL` (`7B83FFFC`) or `CONTROL_STREAM` (`7B83FFFD`).
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, Utc};
@@ -25,7 +24,7 @@ use crate::ble::{
 };
 use crate::protocol::{fmt_utc, G7GlucoseReading};
 use crate::domain::pump::{BolusEvent, PumpTelemetryPatch};
-use crate::store::StateStore;
+use crate::store::CredentialsStore;
 use crate::protocol::tandem::framing::{
     packetize_unsigned, PacketAssembler, RawTandemMessage, DEFAULT_MAX_CHUNK_SIZE,
     ERROR_RESPONSE_OPCODE,
@@ -594,11 +593,10 @@ impl<'a> TandemSession<'a> {
     pub async fn authenticate(
         &mut self,
         pairing_code: Option<&str>,
-        state_path: &Path,
+        creds_store: &CredentialsStore,
         force_fresh: bool,
     ) -> Result<[u8; 32], BleError> {
-        let store = StateStore::from_state_path(state_path);
-        let creds = store.load_credentials();
+        let creds = creds_store.load();
         let cached_secret: Option<[u8; 32]> = if force_fresh {
             None
         } else {
@@ -618,7 +616,7 @@ impl<'a> TandemSession<'a> {
             info!("Attempting fast Tandem JPAKE key confirmation with cached derived secret...");
             match self.run_jpake_exchange(&code_str, Some(secret)).await {
                 Ok(sec) => {
-                    self.persist_auth(&store, &code_str, sec);
+                    self.persist_auth(creds_store, &code_str, sec);
                     return Ok(sec);
                 }
                 Err(BleError::Auth(msg)) if pairing_code.is_some() => {
@@ -626,7 +624,7 @@ impl<'a> TandemSession<'a> {
                         "Cached Tandem derived secret rejected ({}); retrying full 6-digit EC-JPAKE with supplied code...",
                         msg
                     );
-                    let _ = store.update_credentials(|c| {
+                    let _ = creds_store.update(|c| {
                         c.pump_derived_secret = None;
                     });
                 }
@@ -645,7 +643,7 @@ impl<'a> TandemSession<'a> {
 
         info!("Running full Tandem 6-digit EC-JPAKE handshake...");
         let sec = self.run_jpake_exchange(&code_str, None).await?;
-        self.persist_auth(&store, &code_str, sec);
+        self.persist_auth(creds_store, &code_str, sec);
         Ok(sec)
     }
 
@@ -677,26 +675,14 @@ impl<'a> TandemSession<'a> {
         }
     }
 
-    fn persist_auth(&self, store: &StateStore, code: &str, secret: [u8; 32]) {
-        let addr = self.device.address.to_uppercase();
-        let name = self.device.name.clone();
-        if let Err(err) = store.update_credentials(|c| {
+    fn persist_auth(&self, creds_store: &CredentialsStore, code: &str, secret: [u8; 32]) {
+        if let Err(err) = creds_store.update(|c| {
             if !code.is_empty() {
                 c.pump_pairing_code = Some(code.to_string());
             }
             c.pump_derived_secret = Some(hex::encode(secret));
         }) {
             warn!("Failed to persist Tandem credentials: {}", err);
-        }
-        if let Err(err) = store.update_devices(|d| {
-            d.active_sources
-                .insert(crate::domain::source::SourceKind::Tandem);
-            d.pump_address = Some(addr);
-            if name.is_some() {
-                d.pump_name = name;
-            }
-        }) {
-            warn!("Failed to persist Tandem device metadata: {}", err);
         }
     }
 

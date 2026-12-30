@@ -11,7 +11,7 @@ use rand_core::{OsRng, RngCore};
 use tempfile::TempDir;
 
 use sugard::bar::{
-    format_polybar, format_widget, make_i3bar_block, read_latest_reading, COLOR_HIGH, COLOR_INFO,
+    format_polybar, format_widget, make_i3bar_block, read_bar_snapshot, COLOR_HIGH, COLOR_INFO,
     COLOR_LOW, COLOR_OK, COLOR_STALE, DEFAULT_STALE_MINUTES,
 };
 use sugard::dashboard::{
@@ -29,11 +29,10 @@ use sugard::protocol::{
     G7GlucoseReading,
 };
 use sugard::storage::{
-    default_data_dir, default_jsonl_path, find_backfill_gap, is_duplicate_reading,
-    load_jsonl_readings, logged_timestamps_for_sensor, merge_and_write_jsonl, resolve_saved_sensor,
-    rotate_jsonl_if_needed, update_state, G7State, PairRequest, SensorState, DEFAULT_LOG_BACKUPS,
-    DEFAULT_LOG_MAX_BYTES, MAX_MEMORY_READINGS,
+    default_data_dir, find_backfill_gap, is_duplicate_reading, logged_timestamps_for_sensor,
+    resolve_saved_sensor, G7State, PairRequest, SensorState,
 };
+use sugard::store::{SugarDb, SugarPaths};
 
 fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -341,7 +340,7 @@ fn test_code_only_resolution_dedup_and_dashboard() {
         )
     );
 
-    // Deduplication & JSONL merge
+    // Deduplication & SQLite persistence
     let r1 = parse_glucose_4e(
         &hex::decode("4e003e130500570400010d009c000602be000f").unwrap(),
         None,
@@ -353,26 +352,11 @@ fn test_code_only_resolution_dedup_and_dashboard() {
     )
     .unwrap();
     let tmp = TempDir::new().unwrap();
-    let jp = tmp.path().join("glucose.jsonl");
-    let m1 = merge_and_write_jsonl(
-        Some(&jp),
-        &[],
-        &[r1.clone(), r2.clone()],
-        DEFAULT_LOG_MAX_BYTES,
-        DEFAULT_LOG_BACKUPS,
-    )
-    .unwrap();
-    assert_eq!(m1.len(), 2);
-    let m2 = merge_and_write_jsonl(
-        Some(&jp),
-        &m1,
-        &[r2],
-        DEFAULT_LOG_MAX_BYTES,
-        DEFAULT_LOG_BACKUPS,
-    )
-    .unwrap();
+    let db = SugarDb::open(&tmp.path().join("sugar.db")).unwrap();
+    assert_eq!(db.insert_readings(&[r1.clone(), r2.clone()]).unwrap().len(), 2);
+    assert!(db.insert_readings(&[r2]).unwrap().is_empty());
+    let m2 = db.recent_readings(100).unwrap();
     assert_eq!(m2.len(), 2);
-    assert_eq!(fs::read_to_string(&jp).unwrap().lines().count(), 2);
 
     // Dashboard rendering
     let full_sensor = SensorState {
@@ -719,16 +703,15 @@ fn test_bar_widget_formats_staleness_and_gap_finder() {
     assert!(w_stale.stale);
 
     let tmp = TempDir::new().unwrap();
-    let p = tmp.path().join("glucose.jsonl");
-    assert!(read_latest_reading(&p, 128).is_none());
-    let content = format!(
-        "{}\n{}\n",
-        serde_json::to_string(&rec_ok).unwrap(),
-        serde_json::to_string(&rec_stale).unwrap()
+    let db_path = tmp.path().join("sugar.db");
+    assert!(read_bar_snapshot(&db_path, true, false).0.is_none());
+    let db = SugarDb::open(&db_path).unwrap();
+    db.insert_readings(&[rec_ok.clone(), rec_stale]).unwrap();
+    let (latest, _) = read_bar_snapshot(&db_path, true, false);
+    assert_eq!(
+        latest.unwrap().reading_utc.as_deref(),
+        Some("2026-12-18T18:52:00Z")
     );
-    fs::write(&p, content).unwrap();
-    let latest = read_latest_reading(&p, 128).unwrap();
-    assert_eq!(latest.reading_utc.as_deref(), Some("2026-12-18T18:52:00Z"));
 
     // Gap detector finds interior holes and chunks leading history to 6h
     let pts = vec![348793, 349093, 358693, 358993, 359293];
@@ -743,47 +726,30 @@ fn test_bar_widget_formats_staleness_and_gap_finder() {
 }
 
 #[test]
-fn test_jsonl_log_rolling_and_continuity() {
+fn test_sqlite_ordering_and_latest_reading() {
     let r1 = parse_glucose_4e(
         &hex::decode("4e003e130500570400010d009c000602be000f").unwrap(),
-        None,
+        Some(Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap()),
     )
     .unwrap();
     let r2 = parse_glucose_4e(
         &hex::decode("4e0065140500580400010800a6000607c8000f").unwrap(),
-        None,
+        Some(Utc.with_ymd_and_hms(2026, 12, 20, 12, 5, 0).unwrap()),
     )
     .unwrap();
     let r3 = parse_glucose_4e(
         &hex::decode("4e00421a05005d0400010900a70006ffa7000f").unwrap(),
-        None,
+        Some(Utc.with_ymd_and_hms(2026, 12, 20, 12, 10, 0).unwrap()),
     )
     .unwrap();
 
     let tmp = TempDir::new().unwrap();
-    let jp = tmp.path().join("glucose.jsonl");
-
-    let m = merge_and_write_jsonl(Some(&jp), &[], &[r1], 200, 2).unwrap();
-    assert!(jp.exists());
-    assert!(!tmp.path().join("glucose.jsonl.1").exists());
-
-    let m = merge_and_write_jsonl(Some(&jp), &m, &[r2], 200, 2).unwrap();
-    assert!(tmp.path().join("glucose.jsonl.1").exists());
-    assert_eq!(fs::read_to_string(&jp).unwrap().lines().count(), 1);
-
-    let bridged = load_jsonl_readings(Some(&jp), true, MAX_MEMORY_READINGS);
-    assert_eq!(bridged.len(), 2);
-
-    let _m = merge_and_write_jsonl(Some(&jp), &m, std::slice::from_ref(&r3), 200, 2).unwrap();
-    assert!(tmp.path().join("glucose.jsonl.1").exists());
-    assert!(tmp.path().join("glucose.jsonl.2").exists());
-    assert!(!tmp.path().join("glucose.jsonl.3").exists());
-
-    let rotated = rotate_jsonl_if_needed(&jp, 1, 2).unwrap();
-    assert!(rotated);
-    assert!(!jp.exists());
-    let latest = read_latest_reading(&jp, 128).unwrap();
-    assert_eq!(latest.glucose_mgdl, r3.glucose_mgdl);
+    let db_path = tmp.path().join("sugar.db");
+    let db = SugarDb::open(&db_path).unwrap();
+    // Insert out of order to verify SQLite returns chronologically newest.
+    db.insert_readings(&[r1, r3.clone(), r2]).unwrap();
+    let (latest, _) = read_bar_snapshot(&db_path, true, false);
+    assert_eq!(latest.unwrap().glucose_mgdl, r3.glucose_mgdl);
 }
 
 #[test]
@@ -793,8 +759,8 @@ fn test_default_paths_use_dot_sugar() {
             let expected_dir = Path::new(&home).join(".sugar");
             assert_eq!(default_data_dir(), expected_dir);
             assert_eq!(
-                default_jsonl_path(),
-                expected_dir.join("logs").join("glucose.jsonl")
+                SugarPaths::resolve(None, None, None).sugar_db,
+                expected_dir.join("sugar.db")
             );
         }
     }
@@ -946,41 +912,45 @@ fn test_multi_sensor_dedup_and_backfill_isolation() {
 #[test]
 fn test_active_sensor_and_pair_request_state_roundtrip() {
     let tmp = TempDir::new().unwrap();
-    let sp = tmp.path().join("state.json");
+    let db = SugarDb::open(&tmp.path().join("sugar.db")).unwrap();
 
-    let mut sensors = BTreeMap::new();
-    sensors.insert(
-        "AA:BB:CC:DD:EE:01".into(),
-        SensorState {
+    db.apply_sensor_patch(
+        "AA:BB:CC:DD:EE:01",
+        &sugard::domain::sensor::SensorInfoPatch {
             name: Some("DXCMold".into()),
             code: Some("1111".into()),
             updated_utc: Some("2026-12-20T10:00:00Z".into()),
             ..Default::default()
         },
-    );
-    sensors.insert(
-        "11:22:33:44:55:02".into(),
-        SensorState {
+    )
+    .unwrap();
+    db.apply_sensor_patch(
+        "11:22:33:44:55:02",
+        &sugard::domain::sensor::SensorInfoPatch {
             name: Some("DXCMnew".into()),
             code: Some("2222".into()),
             updated_utc: Some("2026-12-19T10:00:00Z".into()),
             ..Default::default()
         },
-    );
-
-    let st = update_state(&sp, |s| {
-        s.sensors = sensors;
-        s.active_sensor = Some("11:22:33:44:55:02".into());
-        s.pair_request = Some(PairRequest {
-            code: "3333".into(),
-            requested_utc: "2026-12-20T11:00:00Z".into(),
-            exclude_addrs: vec!["11:22:33:44:55:02".into()],
-            status: "scanning".into(),
-            message: Some("Scanning...".into()),
-            ..Default::default()
-        });
-    })
+    )
     .unwrap();
+    db.set_active_sensor("11:22:33:44:55:02").unwrap();
+    db.save_pair_request(Some(&PairRequest {
+        code: "3333".into(),
+        requested_utc: "2026-12-20T11:00:00Z".into(),
+        exclude_addrs: vec!["11:22:33:44:55:02".into()],
+        status: "scanning".into(),
+        message: Some("Scanning...".into()),
+        ..Default::default()
+    }))
+    .unwrap();
+
+    let st = G7State {
+        sensors: db.all_sensors().unwrap(),
+        active_sensor: db.get_active_sensor().unwrap(),
+        pair_request: db.load_pair_request().unwrap(),
+        ..Default::default()
+    };
 
     // active_sensor takes precedence over updated_utc when resolving default target
     let (cd, nm, mac) = resolve_saved_sensor(&st, None, None, None);
@@ -993,7 +963,8 @@ fn test_active_sensor_and_pair_request_state_roundtrip() {
 #[test]
 fn test_warmup_and_expired_bar_and_dashboard_rendering() {
     let tmp = TempDir::new().unwrap();
-    let jp = tmp.path().join("glucose.jsonl");
+    let db_path = tmp.path().join("sugar.db");
+    let db = SugarDb::open(&db_path).unwrap();
     let now = Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap();
 
     // 1. Warmup reading: uptime=600s (10 min in -> 17 min left of 27m G7 warmup), received 1 min ago -> ~16m left
@@ -1013,7 +984,7 @@ fn test_warmup_and_expired_bar_and_dashboard_rendering() {
     assert_eq!(w.color, COLOR_INFO);
     assert!(!w.stale);
 
-    // Ensure read_latest_reading picks up warmup record over an older glucose reading
+    // Ensure latest_reading picks up warmup record over an older glucose reading
     let old_bg = G7GlucoseReading {
         received_utc: "2026-12-20T11:00:00Z".into(),
         reading_utc: Some("2026-12-20T11:00:00Z".into()),
@@ -1025,15 +996,10 @@ fn test_warmup_and_expired_bar_and_dashboard_rendering() {
         state_name: "OK".into(),
         ..serde_json::from_str("{}").unwrap()
     };
-    let _ = merge_and_write_jsonl(
-        Some(&jp),
-        &[],
-        &[old_bg.clone(), warmup_rec.clone()],
-        DEFAULT_LOG_MAX_BYTES,
-        DEFAULT_LOG_BACKUPS,
-    )
-    .unwrap();
-    let latest = read_latest_reading(&jp, 128).unwrap();
+    db.insert_readings(&[old_bg.clone(), warmup_rec.clone()])
+        .unwrap();
+    let (latest, _) = read_bar_snapshot(&db_path, true, false);
+    let latest = latest.unwrap();
     assert_eq!(latest.state_code, 0x02);
     assert_eq!(latest.glucose_mgdl, None);
 

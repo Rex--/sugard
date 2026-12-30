@@ -5,6 +5,36 @@ use serde::{Deserialize, Serialize};
 
 use crate::time::{format_duration, local_tz_abbrev, parse_utc};
 
+pub fn state_name_for_code(code: u8) -> &'static str {
+    match code {
+        0x00 => "Unknown",
+        0x01 => "Stopped",
+        0x02 => "Warmup",
+        0x03 => "Unused",
+        0x04 => "First of Two Calibrations Needed",
+        0x05 => "Second Calibration Needed",
+        0x06 => "OK",
+        0x07 => "Needs Calibration",
+        0x08 => "Calibration Error 1",
+        0x09 => "Calibration Error 0",
+        0x0A => "Calibration Linearity Fit Failure",
+        0x0B => "Sensor Failed Due to Counts Aberration",
+        0x0C => "Sensor Failed Due to Residual Aberration",
+        0x0D => "Out of Calibration Due to Outlier",
+        0x0E => "Outlier Calibration Request",
+        0x0F => "Session Expired",
+        0x10 => "Session Failed Due to Unrecoverable Error",
+        0x11 => "Session Failed Due to Transmitter Error",
+        0x12 => "Temporary Sensor Issue (Wait)",
+        0x13 => "Sensor Failed Due to Progressive Sensor Decay",
+        0x14 => "Sensor Failed Due to High Counts Aberration",
+        0x15 => "Sensor Failed Due to Low Counts Aberration",
+        0x16 => "Sensor Restarted",
+        0x18 => "OK (18)",
+        _ => "Unknown",
+    }
+}
+
 pub fn fmt_volts(val: u16) -> String {
     if val >= 1000 {
         format!("{:.2}V", val as f64 / 1000.0)

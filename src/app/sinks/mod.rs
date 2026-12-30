@@ -18,8 +18,11 @@ use crate::devices::{LinkStatus, PairingProgress};
 use crate::domain::pump::BolusEvent;
 use crate::domain::source::SourceKind;
 use crate::protocol::G7GlucoseReading;
-use crate::storage::{resolve_saved_sensor, MAX_MEMORY_BOLUSES, MAX_MEMORY_READINGS};
-use crate::store::StateStore;
+use crate::storage::{resolve_saved_sensor, G7State};
+use crate::store::SugarDb;
+
+const DASH_MAX_READINGS: usize = 10_080;
+const DASH_MAX_BOLUSES: usize = 5_000;
 
 /// Events fanned out from `app::Runtime` after persistence & deduplication.
 #[derive(Debug, Clone)]
@@ -84,9 +87,9 @@ impl Sink for LinePrinterSink {
     }
 }
 
-/// Live terminal dashboard sink replacing `SharedDashState` / `draw_live_dash`.
+/// Live terminal dashboard sink backed by `SugarDb`.
 pub struct LiveDashboardSink {
-    store: StateStore,
+    db: SugarDb,
     use_mmol: bool,
     use_color: bool,
     use_alt_screen: bool,
@@ -98,14 +101,14 @@ pub struct LiveDashboardSink {
 
 impl LiveDashboardSink {
     pub fn new(
-        store: StateStore,
+        db: SugarDb,
         use_mmol: bool,
         readings: Vec<G7GlucoseReading>,
         boluses: Vec<BolusEvent>,
     ) -> Self {
         let is_tty = is_stdout_tty();
         Self {
-            store,
+            db,
             use_mmol,
             use_color: is_tty,
             use_alt_screen: is_tty,
@@ -117,7 +120,24 @@ impl LiveDashboardSink {
     }
 
     fn render(&mut self) -> anyhow::Result<()> {
-        let st = self.store.load_merged();
+        let pump = self.db.latest_pump_state(None).ok().flatten();
+        let active_sources = self.db.active_sources().unwrap_or_default();
+        let active_source = if active_sources.contains(&SourceKind::Tandem) && pump.is_some() {
+            Some("tandem".to_string())
+        } else if active_sources.contains(&SourceKind::G7) {
+            Some("g7".to_string())
+        } else {
+            active_sources.iter().next().map(|s| s.to_string())
+        };
+        let st = G7State {
+            sensors: self.db.all_sensors().unwrap_or_default(),
+            active_sensor: self.db.get_active_sensor().ok().flatten(),
+            active_source,
+            pump,
+            daemon_pid: self.db.get_daemon_pid().ok().flatten(),
+            pair_request: self.db.load_pair_request().ok().flatten(),
+            extra: BTreeMap::new(),
+        };
         let (code, target_name, target_addr) = resolve_saved_sensor(&st, None, None, None);
         let sensor = target_addr
             .as_deref()
@@ -173,8 +193,8 @@ impl Sink for LiveDashboardSink {
             DomainEvent::NewReadings { items, .. } => {
                 self.readings.extend(items.iter().cloned());
                 crate::domain::sort_readings(&mut self.readings);
-                if self.readings.len() > MAX_MEMORY_READINGS {
-                    let drop_n = self.readings.len() - MAX_MEMORY_READINGS;
+                if self.readings.len() > DASH_MAX_READINGS {
+                    let drop_n = self.readings.len() - DASH_MAX_READINGS;
                     self.readings.drain(..drop_n);
                 }
             }
@@ -182,8 +202,8 @@ impl Sink for LiveDashboardSink {
                 self.boluses.extend(items.iter().cloned());
                 self.boluses
                     .sort_by(|a, b| a.timestamp_utc.cmp(&b.timestamp_utc));
-                if self.boluses.len() > MAX_MEMORY_BOLUSES {
-                    let drop_n = self.boluses.len() - MAX_MEMORY_BOLUSES;
+                if self.boluses.len() > DASH_MAX_BOLUSES {
+                    let drop_n = self.boluses.len() - DASH_MAX_BOLUSES;
                     self.boluses.drain(..drop_n);
                 }
             }

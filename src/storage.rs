@@ -1,32 +1,24 @@
-//! Persistent state (`state.json`), JSONL deduplication, size-based log rolling, and backfill gap finder.
+//! Shared backfill configuration, pairing request model, and path/sensor helpers.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tracing::{info, warn};
 
 pub use crate::domain::dedup::{
     is_duplicate_bolus, is_duplicate_reading, logged_timestamps_for_sensor, sort_readings,
 };
 pub use crate::domain::gaps::{
-    add_history_gap, compute_unfetched_gaps, find_backfill_gap, resolve_history_gap,
+    add_history_gap, compute_unfetched_gaps, find_backfill_gap, merge_ranges, missing_ranges_in,
+    resolve_history_gap,
 };
 pub use crate::domain::pump::{BolusEvent, PumpState};
 pub use crate::domain::sensor::SensorState;
 use crate::protocol::parse_utc;
-use crate::protocol::G7GlucoseReading;
 
 pub const HEALTH_REFRESH_SECONDS: i64 = 1800; // 30 min
-pub const DEFAULT_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB (~96 days of 5m CGM / ~19 days of 1m CGM per file)
-pub const DEFAULT_LOG_BACKUPS: usize = 100; // ~1 GiB total (~26 years of 5m CGM / ~5+ years of 1m CGM)
-pub const MAX_MEMORY_READINGS: usize = 10_080; // ~7 days of 1m Libre 3+ / ~35 days of 5m G7 in RAM
-pub const MAX_MEMORY_BOLUSES: usize = 5000; // ~1+ year of boluses in RAM
 /// Maximum on-sensor history buffer supported by Dexcom G7 via `0x59` backfill (24 hours).
 pub const G7_MAX_BACKFILL_MINUTES: u32 = 1440;
 
@@ -48,7 +40,6 @@ impl BackfillMode {
         !matches!(self, Self::Disabled)
     }
 
-    /// Resolve effective backfill window in minutes for Dexcom G7 (capped at 24h hardware buffer).
     pub fn g7_minutes(self) -> u32 {
         match self {
             Self::Disabled => 0,
@@ -57,7 +48,6 @@ impl BackfillMode {
         }
     }
 
-    /// Resolve optional lookback cutoff in minutes for Tandem (`None` = walk entire pump flash).
     pub fn tandem_limit_minutes(self) -> Option<u32> {
         match self {
             Self::Disabled => Some(0),
@@ -97,7 +87,9 @@ impl std::str::FromStr for BackfillMode {
             (s.as_str(), 1)
         };
         let n: u32 = num_str.parse().map_err(|_| {
-            format!("invalid --backfill value '{raw}' (use 'all', 'max', '0'/'off', or duration like '1440', '24h', '7d')")
+            format!(
+                "invalid --backfill value '{raw}' (use 'all', 'max', '0'/'off', or duration like '1440', '24h', '7d')"
+            )
         })?;
         if n == 0 {
             Ok(Self::Disabled)
@@ -134,6 +126,7 @@ impl PairRequest {
     }
 }
 
+/// In-memory view combining sensor metadata, pump state, and active source (for UI / resolution).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct G7State {
     #[serde(default)]
@@ -152,12 +145,7 @@ pub struct G7State {
     pub extra: BTreeMap<String, Value>,
 }
 
-/// Resolve the default data directory (`~/.sugar`) for `state.json`, `certs.json`, and `logs/`.
-///
-/// Order:
-/// 1. `SUGAR_DATA_DIR` environment variable (or legacy `SUGARD_DATA_DIR`) if set.
-/// 2. `$HOME/.sugar`.
-/// 3. Current working directory fallback if `HOME` is unset.
+/// Resolve the default data directory (`~/.sugar`).
 pub fn default_data_dir() -> PathBuf {
     for var in ["SUGAR_DATA_DIR", "SUGARD_DATA_DIR"] {
         if let Ok(dir) = std::env::var(var) {
@@ -174,419 +162,7 @@ pub fn default_data_dir() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// Resolve the state path inside `data_dir` (`state.json`), migrating legacy `g7_state.json` if needed.
-pub fn state_path_in_dir(dir: &Path) -> PathBuf {
-    let path = dir.join("state.json");
-    if !path.exists() {
-        let legacy = dir.join("g7_state.json");
-        if legacy.exists() {
-            if fs::rename(&legacy, &path).is_ok() {
-                info!(
-                    "Migrated legacy {} -> {}",
-                    legacy.display(),
-                    path.display()
-                );
-            } else {
-                return legacy;
-            }
-        }
-    }
-    path
-}
-
-/// Default persistent state path (`~/.sugar/state.json`).
-///
-/// Automatically migrates legacy `~/.sugar/g7_state.json` if `state.json` does not exist yet.
-pub fn default_state_path() -> PathBuf {
-    state_path_in_dir(&default_data_dir())
-}
-
-/// Default directory for rolled JSONL logs (`~/.sugar/logs`, or `SUGAR_LOG_DIR` if set).
-pub fn default_log_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("SUGAR_LOG_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
-        }
-    }
-    default_data_dir().join("logs")
-}
-
-/// Default JSONL log path (`~/.sugar/logs/glucose.jsonl`).
-pub fn default_jsonl_path() -> PathBuf {
-    default_log_dir().join("glucose.jsonl")
-}
-
-/// Default bolus history JSONL path (`~/.sugar/logs/boluses.jsonl`).
-pub fn default_boluses_path() -> PathBuf {
-    default_log_dir().join("boluses.jsonl")
-}
-
-fn read_boluses_file(path: &Path, max_lines: Option<usize>) -> Vec<BolusEvent> {
-    if !path.exists() {
-        return Vec::new();
-    }
-    let Ok(bytes) = fs::read(path) else {
-        return Vec::new();
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    let mut lines: Vec<&str> = text.lines().collect();
-    if let Some(limit) = max_lines {
-        if lines.len() > limit {
-            lines = lines.split_off(lines.len() - limit);
-        }
-    }
-    let mut out = Vec::with_capacity(lines.len());
-    for line in lines {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(b) = serde_json::from_str::<BolusEvent>(trimmed) {
-            out.push(b);
-        }
-    }
-    out
-}
-
-/// Load recent boluses from `path` (bridging `path.1` after a rollover or out-of-order backfill split).
-pub fn load_boluses(path: &Path, max_records: usize) -> Vec<BolusEvent> {
-    let mut current = read_boluses_file(path, Some(max_records));
-    current.sort_by(|a, b| a.timestamp_utc.cmp(&b.timestamp_utc));
-    let mut combined = current.clone();
-    let prev_path = rotated_log_path(path, 1);
-    let need_prev = if !prev_path.exists() {
-        false
-    } else if current.len() < max_records {
-        true
-    } else {
-        // Bridge `.1` too if its tail is newer than `current`'s oldest loaded entry
-        let cur_oldest = current.first().map(|b| b.timestamp_utc.as_str());
-        let prev_newest = read_boluses_file(&prev_path, Some(1))
-            .pop()
-            .map(|b| b.timestamp_utc);
-        matches!((cur_oldest, prev_newest.as_deref()), (Some(co), Some(pn)) if pn > co)
-    };
-    if need_prev {
-        let prev_recs = read_boluses_file(&prev_path, Some(max_records));
-        if !prev_recs.is_empty() {
-            let mut deduped = prev_recs;
-            for rec in current {
-                if !is_duplicate_bolus(&rec, &deduped) {
-                    deduped.push(rec);
-                }
-            }
-            combined = deduped;
-        }
-    }
-    combined.sort_by(|a, b| a.timestamp_utc.cmp(&b.timestamp_utc));
-    if combined.len() > max_records {
-        combined = combined.split_off(combined.len() - max_records);
-    }
-    combined
-}
-
-pub fn merge_and_write_boluses(
-    path: Option<&Path>,
-    existing: &[BolusEvent],
-    new_boluses: &[BolusEvent],
-    max_bytes: u64,
-    backup_count: usize,
-) -> std::io::Result<Vec<BolusEvent>> {
-    let mut merged = existing.to_vec();
-    let newest_existing_ts = merged
-        .iter()
-        .map(|b| b.timestamp_utc.as_str())
-        .max()
-        .map(String::from);
-
-    let mut sorted_new = new_boluses.to_vec();
-    sorted_new.sort_by(|a, b| a.timestamp_utc.cmp(&b.timestamp_utc));
-
-    let mut to_add = Vec::new();
-    for b in sorted_new {
-        if b.units <= 0.0 {
-            continue;
-        }
-        if !is_duplicate_bolus(&b, &merged) {
-            merged.push(b.clone());
-            to_add.push(b);
-        }
-    }
-
-    if let Some(p) = path {
-        if !to_add.is_empty() {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
-            }
-            let has_older = newest_existing_ts
-                .as_deref()
-                .and_then(parse_utc)
-                .map(|max_dt| {
-                    to_add.iter().any(|b| {
-                        parse_utc(&b.timestamp_utc)
-                            .map(|d| (max_dt - d).num_seconds() > 300)
-                            .unwrap_or(false)
-                    })
-                })
-                .unwrap_or(false);
-
-            if has_older && p.exists() {
-                let mut all = read_boluses_file(p, None);
-                for rec in &to_add {
-                    if !is_duplicate_bolus(rec, &all) {
-                        all.push(rec.clone());
-                    }
-                }
-                all.sort_by(|a, b| a.timestamp_utc.cmp(&b.timestamp_utc));
-                let tmp_path = p.with_file_name(format!(
-                    ".{}.tmp.{}",
-                    p.file_name().and_then(|s| s.to_str()).unwrap_or("boluses.jsonl"),
-                    std::process::id()
-                ));
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&tmp_path)?;
-                for rec in &all {
-                    let line = serde_json::to_string(rec)
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                    writeln!(file, "{line}")?;
-                }
-                file.sync_all()?;
-                fs::rename(&tmp_path, p)?;
-            } else {
-                let _ = rotate_jsonl_if_needed(p, max_bytes, backup_count)?;
-                let mut file = OpenOptions::new().create(true).append(true).open(p)?;
-                for rec in &to_add {
-                    let line = serde_json::to_string(rec)
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                    writeln!(file, "{line}")?;
-                }
-            }
-        }
-    }
-
-    merged.sort_by(|a, b| a.timestamp_utc.cmp(&b.timestamp_utc));
-    if merged.len() > MAX_MEMORY_BOLUSES {
-        merged = merged.split_off(merged.len() - MAX_MEMORY_BOLUSES);
-    }
-    Ok(merged)
-}
-
-/// Partition chronologically sorted serialized JSONL lines into `<= max_bytes` chunks and write them
-/// across `path.<N>` (oldest) .. `path.1` .. `path` (newest), preserving any pre-existing older backups.
-/// Returns total number of files written (0 if no repack was needed).
-fn repack_sorted_lines_by_size(
-    path: &Path,
-    sorted_lines: &[String],
-    max_bytes: u64,
-    backup_count: usize,
-) -> std::io::Result<usize> {
-    if max_bytes == 0 || sorted_lines.is_empty() {
-        return Ok(0);
-    }
-    let total_bytes: u64 = sorted_lines.iter().map(|l| l.len() as u64 + 1).sum();
-    if total_bytes <= max_bytes {
-        return Ok(0);
-    }
-
-    let mut chunks: Vec<Vec<&str>> = Vec::new();
-    let mut cur: Vec<&str> = Vec::new();
-    let mut cur_bytes: u64 = 0;
-    for line in sorted_lines {
-        let line_bytes = line.len() as u64 + 1;
-        if !cur.is_empty() && cur_bytes + line_bytes > max_bytes {
-            chunks.push(cur);
-            cur = Vec::new();
-            cur_bytes = 0;
-        }
-        cur.push(line.as_str());
-        cur_bytes += line_bytes;
-    }
-    if !cur.is_empty() {
-        chunks.push(cur);
-    }
-    if chunks.len() <= 1 {
-        return Ok(0);
-    }
-
-    let write_atomic = |dest: &Path, chunk: &[&str]| -> std::io::Result<()> {
-        let tmp_path = dest.with_file_name(format!(
-            ".{}.repack.{}",
-            dest.file_name().and_then(|s| s.to_str()).unwrap_or("log.jsonl"),
-            std::process::id()
-        ));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)?;
-        for l in chunk {
-            writeln!(file, "{l}")?;
-        }
-        file.sync_all()?;
-        fs::rename(&tmp_path, dest)?;
-        Ok(())
-    };
-
-    let newest_chunk = chunks.pop().unwrap();
-    let extra_backups = chunks.len();
-
-    if backup_count > 0 {
-        // Shift pre-existing backups up by `extra_backups` so oldest backups stay at higher indices
-        for idx in (1..=backup_count).rev() {
-            let src = rotated_log_path(path, idx);
-            if !src.exists() {
-                continue;
-            }
-            let dest_idx = idx + extra_backups;
-            if dest_idx > backup_count {
-                let _ = fs::remove_file(&src);
-            } else {
-                fs::rename(&src, rotated_log_path(path, dest_idx))?;
-            }
-        }
-        // Write newly split older chunks into .extra_backups (oldest) .. .1 (most recent backup)
-        for (i, chunk) in chunks.iter().enumerate() {
-            let backup_idx = extra_backups - i;
-            if backup_idx <= backup_count {
-                write_atomic(&rotated_log_path(path, backup_idx), chunk)?;
-            }
-        }
-    }
-
-    write_atomic(path, &newest_chunk)?;
-    let written = 1 + extra_backups.min(backup_count);
-    info!(
-        "Repacked {} into {} chronological files (<= {} bytes each)",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
-        written,
-        max_bytes
-    );
-    Ok(written)
-}
-
-/// If `path` (`glucose.jsonl`) exceeds `max_bytes` (e.g. after a large historical backfill),
-/// sort it chronologically and split cleanly into `path.N` (oldest) .. `path.1` .. `path` (newest).
-pub fn repack_jsonl_by_size(
-    path: &Path,
-    max_bytes: u64,
-    backup_count: usize,
-) -> std::io::Result<usize> {
-    if max_bytes == 0 || !path.exists() {
-        return Ok(0);
-    }
-    let Ok(meta) = fs::metadata(path) else {
-        return Ok(0);
-    };
-    if meta.len() <= max_bytes {
-        return Ok(0);
-    }
-    let mut all = read_jsonl_file(path, None);
-    sort_readings(&mut all);
-    let mut lines = Vec::with_capacity(all.len());
-    for rec in &all {
-        lines.push(
-            serde_json::to_string(rec)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
-        );
-    }
-    repack_sorted_lines_by_size(path, &lines, max_bytes, backup_count)
-}
-
-/// If `path` (`boluses.jsonl`) exceeds `max_bytes`, sort chronologically and split into rotated backups.
-pub fn repack_boluses_by_size(
-    path: &Path,
-    max_bytes: u64,
-    backup_count: usize,
-) -> std::io::Result<usize> {
-    if max_bytes == 0 || !path.exists() {
-        return Ok(0);
-    }
-    let Ok(meta) = fs::metadata(path) else {
-        return Ok(0);
-    };
-    if meta.len() <= max_bytes {
-        return Ok(0);
-    }
-    let mut all = read_boluses_file(path, None);
-    all.sort_by(|a, b| a.timestamp_utc.cmp(&b.timestamp_utc));
-    let mut lines = Vec::with_capacity(all.len());
-    for rec in &all {
-        lines.push(
-            serde_json::to_string(rec)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
-        );
-    }
-    repack_sorted_lines_by_size(path, &lines, max_bytes, backup_count)
-}
-
-pub fn load_state(path: &Path) -> G7State {
-    if !path.exists() {
-        return G7State::default();
-    }
-    match fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str::<G7State>(&text) {
-            Ok(state) => state,
-            Err(err) => {
-                warn!("Could not parse state file {}: {}", path.display(), err);
-                G7State::default()
-            }
-        },
-        Err(err) => {
-            warn!("Could not read state file {}: {}", path.display(), err);
-            G7State::default()
-        }
-    }
-}
-
-pub fn save_state(path: &Path, state: &G7State) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let tmp_path = path.with_file_name(format!(
-        ".{}.tmp.{}",
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("state.json"),
-        std::process::id()
-    ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp_path)?;
-    let mut payload = serde_json::to_string_pretty(state)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    payload.push('\n');
-    file.write_all(payload.as_bytes())?;
-    file.sync_all()?;
-    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
-    fs::rename(&tmp_path, path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
-
-/// Reload the latest `state.json`, apply `mutate`, and atomically write it back under an advisory `flock`.
-pub fn update_state<F>(path: &Path, mutate: F) -> std::io::Result<G7State>
-where
-    F: FnOnce(&mut G7State),
-{
-    crate::store::lock::with_path_lock(path, || {
-        let mut state = load_state(path);
-        mutate(&mut state);
-        save_state(path, &state)?;
-        Ok(state)
-    })
-}
-
-/// Resolve `(code, name, address)` from `g7_state.json` when user supplies only `--code` or no target.
+/// Resolve `(code, name, address)` for direct Dexcom G7 discovery.
 pub fn resolve_saved_sensor(
     state: &G7State,
     code: Option<&str>,
@@ -621,7 +197,6 @@ pub fn resolve_saved_sensor(
     }
 
     if let Some(cd) = code.filter(|s| !s.is_empty()) {
-        // 1. Exact code match in state
         for (mac, entry) in sensors {
             if entry.code.as_deref() == Some(cd) {
                 return (
@@ -631,7 +206,6 @@ pub fn resolve_saved_sensor(
                 );
             }
         }
-        // 2. Backwards-compat: single saved sensor without 'code' field yet
         if sensors.len() == 1 {
             if let Some((mac, entry)) = sensors.iter().next() {
                 if entry.code.as_deref().unwrap_or("").is_empty() {
@@ -643,11 +217,9 @@ pub fn resolve_saved_sensor(
                 }
             }
         }
-        // 3. Unknown new sensor -> auto-discover any DXCM* matching code
         return (Some(cd.to_string()), None, None);
     }
 
-    // Neither code, name, nor address specified -> prefer explicit active_sensor, then most recently updated
     if let Some(ref active_mac) = state.active_sensor {
         let up = active_mac.to_uppercase();
         if let Some(entry) = sensors.get(&up) {
@@ -685,227 +257,4 @@ pub fn is_health_stale(sensor_entry: &SensorState, now: DateTime<Utc>, max_age_s
         .map(|dt| (now - dt).num_seconds() <= max_age_s)
         .unwrap_or(false);
     !cal_ok
-}
-
-pub fn rotated_log_path(path: &Path, index: usize) -> PathBuf {
-    let fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("glucose.jsonl");
-    path.with_file_name(format!("{fname}.{index}"))
-}
-
-fn read_jsonl_file(path: &Path, max_lines: Option<usize>) -> Vec<G7GlucoseReading> {
-    if !path.exists() {
-        return Vec::new();
-    }
-    let Ok(bytes) = fs::read(path) else {
-        return Vec::new();
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    let mut raw_lines: Vec<&str> = text.lines().collect();
-    if let Some(limit) = max_lines {
-        if raw_lines.len() > limit {
-            raw_lines = raw_lines.split_off(raw_lines.len() - limit);
-        }
-    }
-    let mut out = Vec::with_capacity(raw_lines.len());
-    for line in raw_lines {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(rec) = serde_json::from_str::<G7GlucoseReading>(trimmed) {
-            out.push(rec);
-        }
-    }
-    out
-}
-
-/// Roll `path -> path.1 -> ... -> path.<backup_count>` when size >= `max_bytes`.
-pub fn rotate_jsonl_if_needed(
-    path: &Path,
-    max_bytes: u64,
-    backup_count: usize,
-) -> std::io::Result<bool> {
-    if max_bytes == 0 || !path.exists() {
-        return Ok(false);
-    }
-    let Ok(meta) = fs::metadata(path) else {
-        return Ok(false);
-    };
-    if meta.len() < max_bytes {
-        return Ok(false);
-    }
-    if backup_count == 0 {
-        let _ = fs::remove_file(path);
-        return Ok(true);
-    }
-
-    let oldest = rotated_log_path(path, backup_count);
-    if oldest.exists() {
-        let _ = fs::remove_file(&oldest);
-    }
-    for idx in (1..backup_count).rev() {
-        let src = rotated_log_path(path, idx);
-        if src.exists() {
-            fs::rename(&src, rotated_log_path(path, idx + 1))?;
-        }
-    }
-    let first = rotated_log_path(path, 1);
-    fs::rename(path, &first)?;
-    info!(
-        "Rotated {} -> {} (max_bytes={}, backups={})",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
-        first.file_name().and_then(|s| s.to_str()).unwrap_or(""),
-        max_bytes,
-        backup_count
-    );
-    Ok(true)
-}
-
-/// Load recent readings from `path` (seamlessly bridging `path.1` after a log rollover
-/// or if `path.1` contains newer records than `path`'s oldest loaded entry).
-pub fn load_jsonl_readings(
-    path: Option<&Path>,
-    include_previous: bool,
-    max_records: usize,
-) -> Vec<G7GlucoseReading> {
-    let Some(p) = path else {
-        return Vec::new();
-    };
-    let mut current = read_jsonl_file(p, Some(max_records));
-    sort_readings(&mut current);
-    let mut combined = current.clone();
-    if include_previous {
-        let prev_path = rotated_log_path(p, 1);
-        let need_prev = if !prev_path.exists() {
-            false
-        } else if current.len() < max_records {
-            true
-        } else {
-            // Also bridge `.1` if its newest entry is newer than `current`'s oldest loaded entry
-            let cur_oldest = current.first().map(|r| r.effective_utc());
-            let prev_newest = read_jsonl_file(&prev_path, Some(1))
-                .pop()
-                .map(|r| r.effective_utc().to_string());
-            matches!((cur_oldest, prev_newest.as_deref()), (Some(co), Some(pn)) if pn > co)
-        };
-        if need_prev {
-            let prev_recs = read_jsonl_file(&prev_path, Some(max_records));
-            if !prev_recs.is_empty() {
-                let mut deduped = prev_recs;
-                for rec in current {
-                    if !is_duplicate_reading(&rec, &deduped) {
-                        deduped.push(rec);
-                    }
-                }
-                combined = deduped;
-            }
-        }
-    }
-    sort_readings(&mut combined);
-    if combined.len() > max_records {
-        combined = combined.split_off(combined.len() - max_records);
-    }
-    combined
-}
-
-/// Deduplicate new readings against `existing` (by sequence or ±30s sensor timestamp), roll if oversized, and append.
-///
-/// If historical backfill inserts records older than the newest logged record, rewrites the active
-/// JSONL file atomically in chronological order so tail readers (`sugarbar`, `sugard`) always see
-/// the most recent readings at the end of the file.
-pub fn merge_and_write_jsonl(
-    path: Option<&Path>,
-    existing: &[G7GlucoseReading],
-    new_readings: &[G7GlucoseReading],
-    max_bytes: u64,
-    backup_count: usize,
-) -> std::io::Result<Vec<G7GlucoseReading>> {
-    let mut merged = existing.to_vec();
-    let newest_existing_utc = merged
-        .iter()
-        .map(|r| r.effective_utc())
-        .max()
-        .map(String::from);
-
-    let mut sorted_new = new_readings.to_vec();
-    sorted_new.sort_by_key(|r| (r.reading_ts_s.unwrap_or(r.timestamp_s), r.sequence.unwrap_or(0)));
-
-    let mut to_add = Vec::new();
-    for r in sorted_new {
-        if !is_duplicate_reading(&r, &merged) {
-            merged.push(r.clone());
-            to_add.push(r);
-        }
-    }
-
-    if let Some(p) = path {
-        if !to_add.is_empty() {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
-            }
-            let has_older = newest_existing_utc
-                .as_deref()
-                .and_then(parse_utc)
-                .map(|max_dt| {
-                    to_add.iter().any(|r| {
-                        parse_utc(r.effective_utc())
-                            .map(|d| (max_dt - d).num_seconds() > 300)
-                            .unwrap_or(false)
-                    })
-                })
-                .unwrap_or(false);
-
-            if has_older && p.exists() {
-                let mut all = read_jsonl_file(p, None);
-                for rec in &to_add {
-                    if !is_duplicate_reading(rec, &all) {
-                        all.push(rec.clone());
-                    }
-                }
-                sort_readings(&mut all);
-                let tmp_path = p.with_file_name(format!(
-                    ".{}.tmp.{}",
-                    p.file_name().and_then(|s| s.to_str()).unwrap_or("glucose.jsonl"),
-                    std::process::id()
-                ));
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&tmp_path)?;
-                for rec in &all {
-                    let line = serde_json::to_string(rec)
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                    writeln!(file, "{line}")?;
-                }
-                file.sync_all()?;
-                fs::rename(&tmp_path, p)?;
-            } else {
-                let _ = rotate_jsonl_if_needed(p, max_bytes, backup_count)?;
-                let mut file = OpenOptions::new().create(true).append(true).open(p)?;
-                for rec in &to_add {
-                    let line = serde_json::to_string(rec)
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                    writeln!(file, "{line}")?;
-                }
-            }
-        }
-    }
-
-    sort_readings(&mut merged);
-    if merged.len() > MAX_MEMORY_READINGS {
-        merged = merged.split_off(merged.len() - MAX_MEMORY_READINGS);
-    }
-    Ok(merged)
-}
-
-/// File metadata signature `(ino, mtime_sec, mtime_nsec, size)` for fast change detection in watch mode.
-pub fn file_sig(path: &Path) -> Option<(u64, i64, i64, u64)> {
-    let st = fs::metadata(path).ok()?;
-    Some((st.ino(), st.mtime(), st.mtime_nsec(), st.size()))
 }

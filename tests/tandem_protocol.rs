@@ -6,9 +6,8 @@ use chrono::{TimeZone, Utc};
 use rand_core::{Error as RandError, RngCore};
 
 use sugard::dashboard::{render_dashboard, DashboardMeta, DashboardOptions};
-use sugard::storage::{
-    load_boluses, merge_and_write_boluses, BolusEvent, PumpState, SensorState,
-};
+use sugard::storage::{BolusEvent, PumpState, SensorState};
+use sugard::store::SugarDb;
 use sugard::protocol::tandem::framing::{
     calculate_crc16, packetize_unsigned, PacketAssembler, DEFAULT_MAX_CHUNK_SIZE,
 };
@@ -331,6 +330,12 @@ fn test_tandem_history_log_g7_and_libre3_plus_decoders() {
     assert_eq!(fsl3.rssi, -70);
     assert!(fsl3.is_backfill);
 
+    // Libre 3+ i16::MIN (-32768) trend sentinel must decode as None, not -3276.8
+    let mut fsl3_unknown_trend = fsl3_raw;
+    fsl3_unknown_trend[12..14].copy_from_slice(&i16::MIN.to_le_bytes());
+    let fsl3_unk = parse_cgm_history_log_record(&fsl3_unknown_trend).unwrap();
+    assert_eq!(fsl3_unk.trend_mgdl_min, None);
+
     // HistoryLogStreamResponse framing (count=2, stream_id=1, g7 || fsl3)
     let mut stream_cargo = vec![2u8, 1u8];
     stream_cargo.extend_from_slice(&g7_raw);
@@ -514,18 +519,16 @@ fn test_cgm_status_c_and_bolus_history_log_parsers() {
             .unwrap();
     assert!(parse_bolus_history_log_record(&started_raw).is_none());
 
-    // Bolus JSONL persistence & deduplication
+    // Bolus SQLite persistence & deduplication
     let tmp = TempDir::new().unwrap();
-    let bp = tmp.path().join("boluses.jsonl");
+    let db = SugarDb::open(&tmp.path().join("sugar.db")).unwrap();
     let now = Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap();
     let ev1 = auto_b.to_bolus_event(446_176_000, now);
     let ev2 = man_b.to_bolus_event(446_176_000, now);
-    let m1 = merge_and_write_boluses(Some(&bp), &[], &[ev1.clone(), ev2.clone()], 0, 12).unwrap();
-    assert_eq!(m1.len(), 2);
+    assert_eq!(db.insert_boluses(&[ev1.clone(), ev2.clone()]).unwrap().len(), 2);
     // Re-adding same boluses must deduplicate
-    let m2 = merge_and_write_boluses(Some(&bp), &m1, &[ev1, ev2], 0, 12).unwrap();
-    assert_eq!(m2.len(), 2);
-    assert_eq!(load_boluses(&bp, 500).len(), 2);
+    assert!(db.insert_boluses(&[ev1, ev2]).unwrap().is_empty());
+    assert_eq!(db.recent_boluses(500).unwrap().len(), 2);
 }
 
 #[test]
@@ -682,18 +685,15 @@ fn test_dashboard_source_switching_sensor_remaining_and_bolus_markers() {
 }
 
 #[test]
-fn test_historical_backfill_preserves_chronological_tail_for_sugarbar_and_boluses() {
-    use sugard::bar::read_latest_reading;
+fn test_historical_backfill_preserves_chronological_order_in_sqlite() {
+    use sugard::bar::read_bar_snapshot;
     use sugard::protocol::G7GlucoseReading;
-    use sugard::storage::{
-        merge_and_write_jsonl, DEFAULT_LOG_BACKUPS, DEFAULT_LOG_MAX_BYTES,
-    };
 
     let tmp = TempDir::new().unwrap();
-    let jp = tmp.path().join("glucose.jsonl");
-    let bp = tmp.path().join("boluses.jsonl");
+    let db_path = tmp.path().join("sugar.db");
+    let db = SugarDb::open(&db_path).unwrap();
 
-    // 1. Live reading at 12:00Z written first
+    // 1. Live reading at 12:00Z inserted first
     let live = G7GlucoseReading {
         received_utc: "2026-12-20T12:00:00Z".into(),
         reading_utc: Some("2026-12-20T12:00:00Z".into()),
@@ -706,16 +706,9 @@ fn test_historical_backfill_preserves_chronological_tail_for_sugarbar_and_boluse
         sensor_address: Some("AA:BB:CC:DD:EE:FF".into()),
         ..serde_json::from_str("{}").unwrap()
     };
-    let m1 = merge_and_write_jsonl(
-        Some(&jp),
-        &[],
-        std::slice::from_ref(&live),
-        DEFAULT_LOG_MAX_BYTES,
-        DEFAULT_LOG_BACKUPS,
-    )
-    .unwrap();
+    db.insert_readings(std::slice::from_ref(&live)).unwrap();
 
-    // 2. Backfill 200 older readings from days earlier (>128 tail_lines!)
+    // 2. Backfill 200 older readings from days earlier
     let mut old_batch = Vec::new();
     for i in 0..200u32 {
         let dt = Utc.with_ymd_and_hms(2026, 12, 10, 0, 0, 0).unwrap()
@@ -733,17 +726,11 @@ fn test_historical_backfill_preserves_chronological_tail_for_sugarbar_and_boluse
             ..serde_json::from_str("{}").unwrap()
         });
     }
-    let _m2 = merge_and_write_jsonl(
-        Some(&jp),
-        &m1,
-        &old_batch,
-        DEFAULT_LOG_MAX_BYTES,
-        DEFAULT_LOG_BACKUPS,
-    )
-    .unwrap();
+    db.insert_readings(&old_batch).unwrap();
 
-    // sugarbar reading only the last 128 lines MUST still find the 12:00Z live reading!
-    let latest = read_latest_reading(&jp, 128).unwrap();
+    // sugarbar reading SQLite MUST still find the 12:00Z live reading!
+    let (latest, _) = read_bar_snapshot(&db_path, true, false);
+    let latest = latest.unwrap();
     assert_eq!(latest.reading_utc.as_deref(), Some("2026-12-20T12:00:00Z"));
     assert_eq!(latest.glucose_mgdl, Some(135));
 
@@ -762,100 +749,11 @@ fn test_historical_backfill_preserves_chronological_tail_for_sugarbar_and_boluse
         is_auto_bolus: true,
         source: Some("auto".into()),
     };
-    let bm1 = merge_and_write_boluses(Some(&bp), &[], &[recent_b], 0, 12).unwrap();
-    let _bm2 = merge_and_write_boluses(Some(&bp), &bm1, &[old_b], 0, 12).unwrap();
-    let lines: Vec<String> = std::fs::read_to_string(&bp)
-        .unwrap()
-        .lines()
-        .map(String::from)
-        .collect();
-    assert_eq!(lines.len(), 2);
-    assert!(lines[0].contains("2026-12-10T08:00:00Z"));
-    assert!(lines[1].contains("2026-12-20T11:30:00Z"));
-}
-
-#[test]
-fn test_repack_jsonl_and_bolus_log_rollover() {
-    use sugard::bar::read_latest_reading;
-    use sugard::protocol::G7GlucoseReading;
-    use sugard::storage::{merge_and_write_jsonl, repack_jsonl_by_size, rotated_log_path};
-
-    let tmp = TempDir::new().unwrap();
-    let jp = tmp.path().join("glucose.jsonl");
-    let bp = tmp.path().join("boluses.jsonl");
-
-    // 1. Write 30 readings (~10 KB total) without rotating, then repack into <= 3500-byte chronological files
-    let mut batch = Vec::new();
-    for i in 0..30u32 {
-        let dt = Utc.with_ymd_and_hms(2026, 12, 10, 0, 0, 0).unwrap()
-            + chrono::Duration::minutes(i as i64 * 5);
-        batch.push(G7GlucoseReading {
-            received_utc: dt.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            reading_utc: Some(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
-            timestamp_s: 565_000_000 + i * 300,
-            reading_ts_s: Some(565_000_000 + i * 300),
-            sequence: Some(100 + i),
-            glucose_mgdl: Some(100 + i as u16),
-            state_code: 0x06,
-            source: "pump_history".into(),
-            sensor_address: Some("AA:BB:CC:DD:EE:FF".into()),
-            ..serde_json::from_str("{}").unwrap()
-        });
-    }
-    let _ = merge_and_write_jsonl(Some(&jp), &[], &batch, 0, 5).unwrap();
-    let written = repack_jsonl_by_size(&jp, 3500, 5).unwrap();
-    assert!(written >= 3, "expected at least 3 repacked files, got {written}");
-
-    // Collect timestamps from oldest backup down to active file and verify strict ordering + size cap
-    let mut all_ts = Vec::new();
-    for idx in (1..written).rev() {
-        let p = rotated_log_path(&jp, idx);
-        let meta = std::fs::metadata(&p).unwrap();
-        assert!(meta.len() <= 3500);
-        for line in std::fs::read_to_string(&p).unwrap().lines() {
-            let r: G7GlucoseReading = serde_json::from_str(line).unwrap();
-            all_ts.push(r.effective_utc().to_string());
-        }
-    }
-    assert!(std::fs::metadata(&jp).unwrap().len() <= 3500);
-    for line in std::fs::read_to_string(&jp).unwrap().lines() {
-        let r: G7GlucoseReading = serde_json::from_str(line).unwrap();
-        all_ts.push(r.effective_utc().to_string());
-    }
-    assert_eq!(all_ts.len(), 30);
-    let mut sorted = all_ts.clone();
-    sorted.sort();
-    assert_eq!(all_ts, sorted);
-
-    // sugarbar still reads the newest reading from the active file
-    let latest = read_latest_reading(&jp, 128).unwrap();
-    assert_eq!(latest.glucose_mgdl, Some(129));
-
-    // 2. Bolus rollover & .1 continuity bridging in load_boluses
-    let b1 = BolusEvent {
-        timestamp_utc: "2026-12-20T10:00:00Z".into(),
-        bolus_id: 1,
-        units: 2.0,
-        is_auto_bolus: false,
-        source: Some("manual".into()),
-    };
-    let b2 = BolusEvent {
-        timestamp_utc: "2026-12-20T11:00:00Z".into(),
-        bolus_id: 2,
-        units: 3.0,
-        is_auto_bolus: true,
-        source: Some("auto".into()),
-    };
-    let bm1 = merge_and_write_boluses(Some(&bp), &[], &[b1], 80, 3).unwrap();
-    assert!(bp.exists());
-    assert!(!rotated_log_path(&bp, 1).exists());
-    let _bm2 = merge_and_write_boluses(Some(&bp), &bm1, &[b2], 80, 3).unwrap();
-    assert!(rotated_log_path(&bp, 1).exists());
-    // load_boluses transparently bridges boluses.jsonl.1 + boluses.jsonl
-    let bridged = load_boluses(&bp, 500);
-    assert_eq!(bridged.len(), 2);
-    assert_eq!(bridged[0].bolus_id, 1);
-    assert_eq!(bridged[1].bolus_id, 2);
+    db.insert_boluses(&[recent_b, old_b]).unwrap();
+    let boluses = db.recent_boluses(10).unwrap();
+    assert_eq!(boluses.len(), 2);
+    assert_eq!(boluses[0].timestamp_utc, "2026-12-10T08:00:00Z");
+    assert_eq!(boluses[1].timestamp_utc, "2026-12-20T11:30:00Z");
 }
 
 #[test]
@@ -1034,83 +932,6 @@ fn test_backfill_mode_parsing_and_source_resolution() {
     assert_eq!(BackfillMode::Minutes(10080).tandem_limit_minutes(), Some(10080)); // full 7d for Tandem
     assert_eq!(BackfillMode::Disabled.g7_minutes(), 0);
     assert_eq!(BackfillMode::Disabled.tandem_limit_minutes(), Some(0));
-}
-
-#[test]
-fn test_load_jsonl_bridges_rotated_backup_when_current_has_old_backfill() {
-    use sugard::protocol::G7GlucoseReading;
-    use sugard::storage::{load_jsonl_readings, merge_and_write_jsonl, rotated_log_path};
-
-    let tmp = TempDir::new().unwrap();
-    let jp = tmp.path().join("glucose.jsonl");
-    let jp1 = rotated_log_path(&jp, 1);
-
-    // `.1` has 4 hours of recent readings (14:00..18:00Z)
-    let mut prev_batch = Vec::new();
-    for i in 0..48u32 {
-        let dt = Utc.with_ymd_and_hms(2026, 12, 20, 14, 0, 0).unwrap()
-            + chrono::Duration::minutes(i as i64 * 5);
-        prev_batch.push(G7GlucoseReading {
-            received_utc: dt.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            reading_utc: Some(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
-            timestamp_s: 598_600_000 + i * 300,
-            reading_ts_s: Some(598_600_000 + i * 300),
-            sequence: Some(5000 + i),
-            glucose_mgdl: Some(120 + (i % 20) as u16),
-            state_code: 0x06,
-            source: "pump".into(),
-            sensor_address: Some("AA:BB:CC:DD:EE:FF".into()),
-            ..serde_json::from_str("{}").unwrap()
-        });
-    }
-    let _ = merge_and_write_jsonl(Some(&jp1), &[], &prev_batch, 0, 5).unwrap();
-
-    // Active `glucose.jsonl` has 600 old September backfill rows + 12 recent live rows (18:05..19:00Z)
-    let mut cur_batch = Vec::new();
-    for i in 0..600u32 {
-        let dt = Utc.with_ymd_and_hms(2026, 9, 16, 0, 0, 0).unwrap()
-            + chrono::Duration::minutes(i as i64 * 5);
-        cur_batch.push(G7GlucoseReading {
-            received_utc: dt.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            reading_utc: Some(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
-            timestamp_s: 590_000_000 + i * 300,
-            reading_ts_s: Some(590_000_000 + i * 300),
-            sequence: Some(100 + i),
-            glucose_mgdl: Some(110),
-            state_code: 0x06,
-            source: "pump_history".into(),
-            sensor_address: Some("AA:BB:CC:DD:EE:FF".into()),
-            ..serde_json::from_str("{}").unwrap()
-        });
-    }
-    for i in 0..12u32 {
-        let dt = Utc.with_ymd_and_hms(2026, 12, 20, 18, 5, 0).unwrap()
-            + chrono::Duration::minutes(i as i64 * 5);
-        cur_batch.push(G7GlucoseReading {
-            received_utc: dt.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            reading_utc: Some(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
-            timestamp_s: 598_614_700 + i * 300,
-            reading_ts_s: Some(598_614_700 + i * 300),
-            sequence: Some(6000 + i),
-            glucose_mgdl: Some(95),
-            state_code: 0x06,
-            source: "pump".into(),
-            sensor_address: Some("AA:BB:CC:DD:EE:FF".into()),
-            ..serde_json::from_str("{}").unwrap()
-        });
-    }
-    let _ = merge_and_write_jsonl(Some(&jp), &[], &cur_batch, 0, 5).unwrap();
-
-    // Even when max_records = 600 (so `current` is full at 600 rows!), `load_jsonl_readings`
-    // must detect `.1`'s newer timestamps and bridge all 60 Dec 20 readings seamlessly!
-    let loaded = load_jsonl_readings(Some(&jp), true, 600);
-    let dec20: Vec<_> = loaded
-        .iter()
-        .filter(|r| r.effective_utc() >= "2026-12-20T14:00:00Z")
-        .collect();
-    assert_eq!(dec20.len(), 60, "expected all 48 from .1 + 12 from current");
-    assert_eq!(dec20.first().unwrap().effective_utc(), "2026-12-20T14:00:00Z");
-    assert_eq!(dec20.last().unwrap().effective_utc(), "2026-12-20T19:00:00Z");
 }
 
 #[test]

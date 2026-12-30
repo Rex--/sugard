@@ -1,13 +1,13 @@
 //! `sugard` — Thin CLI shell delegating to the layered `sugard::app` runtime.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::time::sleep;
 use tracing::warn;
@@ -25,16 +25,50 @@ use sugard::dashboard::{
     format_live_frame_sized, is_stdout_tty, render_dashboard, terminal_size, DashboardMeta,
     DashboardOptions, ENTER_ALT_SCREEN, EXIT_ALT_SCREEN,
 };
-use sugard::keks::KeksCertBundle;
-use sugard::protocol::{fmt_utc, G7GlucoseReading};
-use sugard::storage::{
-    file_sig, load_boluses, load_jsonl_readings, load_state, merge_and_write_boluses,
-    merge_and_write_jsonl, resolve_saved_sensor, update_state, BackfillMode, BolusEvent,
-    PairRequest, DEFAULT_LOG_BACKUPS, DEFAULT_LOG_MAX_BYTES, MAX_MEMORY_BOLUSES,
-    MAX_MEMORY_READINGS,
-};
-use sugard::store::{is_lock_held, StateStore, SugarPaths};
 use sugard::devices::tandem::session::{wait_for_tandem_pump, TandemSession};
+use sugard::domain::gaps::{add_history_gap, compute_unfetched_gaps};
+use sugard::domain::source::SourceKind;
+use sugard::keks::KeksCertBundle;
+use sugard::protocol::{fmt_utc, parse_utc, G7GlucoseReading};
+use sugard::storage::{resolve_saved_sensor, BackfillMode, BolusEvent, G7State, PairRequest};
+use sugard::store::{
+    is_lock_held, CredentialsStore, ExportFormat, ExportKind, SugarDb, SugarPaths,
+};
+
+const DASH_MAX_READINGS: usize = 10_080;
+const DASH_MAX_BOLUSES: usize = 5_000;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ExportWhat {
+    Readings,
+    Boluses,
+    Telemetry,
+}
+
+impl From<ExportWhat> for ExportKind {
+    fn from(v: ExportWhat) -> Self {
+        match v {
+            ExportWhat::Readings => ExportKind::Readings,
+            ExportWhat::Boluses => ExportKind::Boluses,
+            ExportWhat::Telemetry => ExportKind::Telemetry,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ExportFmt {
+    Jsonl,
+    Csv,
+}
+
+impl From<ExportFmt> for ExportFormat {
+    fn from(v: ExportFmt) -> Self {
+        match v {
+            ExportFmt::Jsonl => ExportFormat::Jsonl,
+            ExportFmt::Csv => ExportFormat::Csv,
+        }
+    }
+}
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
@@ -58,6 +92,21 @@ pub enum Commands {
         /// Maximum seconds to wait for pairing before returning (default: 600)
         #[arg(long, default_value_t = 600)]
         timeout: u64,
+    },
+
+    /// Export readings, boluses, or pump telemetry from sugar.db to stdout
+    Export {
+        /// Table to export
+        #[arg(long, value_enum)]
+        what: ExportWhat,
+
+        /// Output format
+        #[arg(long, value_enum, default_value_t = ExportFmt::Jsonl)]
+        format: ExportFmt,
+
+        /// Optional start filter: UTC ISO timestamp or relative duration (e.g. 24h, 7d, 90m)
+        #[arg(long)]
+        since: Option<String>,
     },
 }
 
@@ -87,31 +136,31 @@ pub struct Cli {
     #[arg(long)]
     pub name: Option<String>,
 
-    /// Optional BLE MAC address; auto-discovered from --code / state
+    /// Optional BLE MAC address; auto-discovered from --code / database
     #[arg(long)]
     pub address: Option<String>,
 
-    /// Base data directory for state files, certs.json, and logs/ (default: ~/.sugar)
+    /// Base data directory for sugar.db, credentials.json, and certs.json (default: ~/.sugar)
     #[arg(long, env = "SUGAR_DATA_DIR")]
     pub data_dir: Option<PathBuf>,
+
+    /// Path to SQLite database (default: <data-dir>/sugar.db)
+    #[arg(long, env = "SUGAR_DB")]
+    pub db: Option<PathBuf>,
 
     /// Path to Dexcom G7 KEKS certs.json (default: <data-dir>/certs.json; only needed for g7)
     #[arg(long, env = "SUGAR_CERTS")]
     pub certs: Option<PathBuf>,
 
-    /// Path to persistent state cache (default: <data-dir>/state.json)
-    #[arg(long, env = "SUGAR_STATE")]
-    pub state: Option<PathBuf>,
-
     /// Backfill window: 'all'/'max' (default), '0'/'off' to disable, or duration (e.g. 1440, 24h, 7d)
     #[arg(long, default_value_t = BackfillMode::All)]
     pub backfill: BackfillMode,
 
-    /// Read-only live dashboard watching glucose.jsonl (default when no BLE mode flag is passed)
+    /// Read-only live dashboard watching sugar.db (default when no BLE mode flag is passed)
     #[arg(long)]
     pub watch: bool,
 
-    /// Run headless BLE collector daemon continuously logging readings to JSONL
+    /// Run headless BLE collector daemon continuously logging readings to sugar.db
     #[arg(long)]
     pub daemon: bool,
 
@@ -123,7 +172,7 @@ pub struct Cli {
     #[arg(long)]
     pub dashboard: bool,
 
-    /// Render dashboard once from cached state/JSONL and exit
+    /// Render dashboard once from sugar.db and exit
     #[arg(long)]
     pub snapshot: bool,
 
@@ -151,18 +200,6 @@ pub struct Cli {
     #[arg(long, conflicts_with = "mgdl")]
     pub mmol: bool,
 
-    /// Directory for rolled JSONL logs: glucose.jsonl & boluses.jsonl (default: <data-dir>/logs)
-    #[arg(long, env = "SUGAR_LOG_DIR")]
-    pub log_dir: Option<PathBuf>,
-
-    /// Roll log files when size reaches this many bytes (default: 10 MiB, 0 to disable)
-    #[arg(long, default_value_t = DEFAULT_LOG_MAX_BYTES)]
-    pub log_max_bytes: u64,
-
-    /// Number of rotated .N log backups to retain (default: 100, ~1 GiB total)
-    #[arg(long, default_value_t = DEFAULT_LOG_BACKUPS)]
-    pub log_backups: usize,
-
     /// Enable debug protocol logging
     #[arg(short, long)]
     pub verbose: bool,
@@ -179,8 +216,7 @@ impl Cli {
     fn resolve_paths(&self) -> SugarPaths {
         SugarPaths::resolve(
             self.data_dir.as_deref(),
-            self.log_dir.as_deref(),
-            self.state.as_deref(),
+            self.db.as_deref(),
             self.certs.as_deref(),
         )
     }
@@ -194,7 +230,58 @@ fn live_daemon_pid(paths: &SugarPaths) -> Option<u32> {
     if !is_lock_held(&paths.daemon_lock) {
         return None;
     }
-    load_state(&paths.state_json).daemon_pid
+    SugarDb::open_readonly(&paths.sugar_db)
+        .ok()
+        .and_then(|db| db.get_daemon_pid().ok().flatten())
+}
+
+fn load_state_from_db(db: &SugarDb) -> G7State {
+    let pump = db.latest_pump_state(None).ok().flatten();
+    let active_sources = db.active_sources().unwrap_or_default();
+    let active_source = if active_sources.contains(&SourceKind::Tandem) && pump.is_some() {
+        Some("tandem".to_string())
+    } else if active_sources.contains(&SourceKind::G7) {
+        Some("g7".to_string())
+    } else {
+        active_sources.iter().next().map(|s| s.to_string())
+    };
+    G7State {
+        sensors: db.all_sensors().unwrap_or_default(),
+        active_sensor: db.get_active_sensor().ok().flatten(),
+        active_source,
+        pump,
+        daemon_pid: db.get_daemon_pid().ok().flatten(),
+        pair_request: db.load_pair_request().ok().flatten(),
+        extra: BTreeMap::new(),
+    }
+}
+
+fn parse_since(raw: &str) -> Result<i64, String> {
+    let s = raw.trim();
+    if let Some(dt) = parse_utc(s) {
+        return Ok(dt.timestamp());
+    }
+    let lower = s.to_ascii_lowercase();
+    let (num_str, mult_s): (&str, i64) = if let Some(n) = lower.strip_suffix('d') {
+        (n, 86_400)
+    } else if let Some(n) = lower.strip_suffix('h') {
+        (n, 3_600)
+    } else if let Some(n) = lower.strip_suffix('m') {
+        (n, 60)
+    } else if let Some(n) = lower.strip_suffix('s') {
+        (n, 1)
+    } else {
+        (lower.as_str(), 60)
+    };
+    let n: i64 = num_str.parse().map_err(|_| {
+        format!(
+            "invalid --since value '{raw}' (use UTC ISO timestamp or relative duration like '24h', '7d', '90m')"
+        )
+    })?;
+    if n < 0 {
+        return Err(format!("--since duration must be non-negative (got '{raw}')"));
+    }
+    Ok(Utc::now().timestamp() - n.saturating_mul(mult_s))
 }
 
 struct AltScreenGuard {
@@ -233,10 +320,11 @@ async fn run_pair_pump(
         return Ok(2);
     }
 
+    let db = SugarDb::open(&paths.sugar_db)?;
+
     // If daemon holds `daemon.lock`, submit the live pairing request via IPC / control queue
     // so we never collide on BlueZ GATT writes with the running service.
     if let Some(pid) = live_daemon_pid(paths) {
-        let store = StateStore::new(paths.clone());
         let cmd = new_pair_pump_command(code.to_string());
         let requested_utc = match &cmd {
             ControlCommand::PairPump { requested_utc, .. } => requested_utc.clone(),
@@ -252,7 +340,7 @@ async fn run_pair_pump(
             paired_name: None,
             updated_utc: Some(requested_utc.clone()),
         };
-        store.update_legacy_compat(|st| st.pair_request = Some(req))?;
+        db.save_pair_request(Some(&req))?;
         let sent_ipc = paths.ipc_socket.exists()
             && send_ipc_request(
                 &paths.ipc_socket,
@@ -272,8 +360,7 @@ async fn run_pair_pump(
         let deadline = Instant::now() + Duration::from_secs(wait_timeout_s.max(30));
         let mut last_msg = String::new();
         loop {
-            let st = load_state(&paths.state_json);
-            if let Some(ref pr) = st.pair_request {
+            if let Some(pr) = db.load_pair_request().ok().flatten() {
                 if pr.requested_utc == requested_utc {
                     let msg = pr.message.as_deref().unwrap_or(&pr.status);
                     if msg != last_msg && pr.status != "pending" {
@@ -298,6 +385,7 @@ async fn run_pair_pump(
     println!("Pairing with Tandem t:slim X2 / Mobi pump (code {code})...");
     println!("Make sure the pump is on: Options -> Device Settings -> Bluetooth Settings -> Pair Device.");
 
+    let creds = CredentialsStore::from_paths(paths);
     let conn = Connection::system().await?;
     let agent = BluezPairingAgent::register(conn.clone(), &cli.adapter).await?;
     let timeout_dur = Duration::from_secs(wait_timeout_s.max(30));
@@ -312,13 +400,11 @@ async fn run_pair_pump(
         )
         .await?;
         let mut sess = TandemSession::connect(&conn, dev, Duration::from_secs(30)).await?;
-        sess.authenticate(Some(code), &paths.state_json, true).await?;
+        sess.authenticate(Some(code), &creds, true).await?;
         let snap = sess.fetch_full_snapshot(true).await?;
-        let store = StateStore::new(paths.clone());
-        let _ = store.apply_pump_patch(&snap.patch);
+        let _ = db.record_pump_telemetry(&snap.patch)?;
+        let _ = db.add_active_source(&SourceKind::Tandem);
 
-        let readings = load_jsonl_readings(Some(&paths.glucose_jsonl), true, MAX_MEMORY_READINGS);
-        let boluses = load_boluses(&paths.boluses_jsonl, MAX_MEMORY_BOLUSES);
         let mut batch = Vec::new();
         let mut bolus_batch = Vec::new();
         if let Some(ref r) = snap.reading {
@@ -328,75 +414,46 @@ async fn run_pair_pump(
         if let Some(ref b) = snap.last_bolus {
             bolus_batch.push(b.clone());
         }
+        let mut fetched_ranges = Vec::new();
+        let mut pending_gaps = db.pending_history_gaps().unwrap_or_default();
+        let mut sensor_kind: Option<&str> = None;
+
         if cli.backfill.is_enabled() {
-            let prev_seq = store.load_devices().last_history_seq;
+            let prev_seq = db
+                .fetched_seq_ranges()
+                .ok()
+                .and_then(|rs| rs.iter().map(|&(_, hi)| hi).max());
             match sess
                 .backfill_cgm_history(snap.pump_time_s, snap.pump_time_utc, prev_seq, 256)
                 .await
             {
                 Ok(sync) => {
-                    let mut new_gaps = Vec::new();
                     if let (Some(req_lo), Some(req_hi)) =
                         (sync.requested_lo_seq, sync.requested_hi_seq)
                     {
-                        new_gaps = sugard::domain::gaps::compute_unfetched_gaps(
-                            req_lo,
-                            req_hi,
-                            sync.first_seq,
-                            sync.last_seq,
-                        );
+                        for (glo, ghi) in
+                            compute_unfetched_gaps(req_lo, req_hi, sync.first_seq, sync.last_seq)
+                        {
+                            add_history_gap(&mut pending_gaps, glo, ghi);
+                        }
                     }
-                    if sync.last_seq.is_some() || sync.first_seq.is_some() || !new_gaps.is_empty() {
-                        let _ = store.update_devices(|d| {
-                            d.active_sources.insert(sugard::domain::source::SourceKind::Tandem);
-                            if let Some(ls) = sync.last_seq {
-                                d.last_history_seq = Some(d.last_history_seq.map_or(ls, |p| p.max(ls)));
-                            }
-                            if let Some(fs) = sync.first_seq {
-                                d.earliest_history_seq =
-                                    Some(d.earliest_history_seq.map_or(fs, |prev| prev.min(fs)));
-                            }
-                            for (glo, ghi) in &new_gaps {
-                                sugard::domain::gaps::add_history_gap(
-                                    &mut d.pending_history_gaps,
-                                    *glo,
-                                    *ghi,
-                                );
-                            }
-                        });
+                    if let (Some(fs), Some(ls)) = (sync.first_seq, sync.last_seq) {
+                        fetched_ranges.push((fs.min(ls), fs.max(ls)));
                     }
-                    if let Some(kind) = sync.sensor_kind {
-                        let _ = store.update_live(|live| {
-                            let p = live.pump.get_or_insert_with(Default::default);
-                            if p.cgm_sensor_type.is_none() {
-                                p.cgm_sensor_type = Some(kind.to_string());
-                            }
-                        });
-                    }
+                    sensor_kind = sync.sensor_kind;
                     batch.extend(sync.readings);
                     bolus_batch.extend(sync.boluses);
                 }
                 Err(err) => warn!("Initial pump history backfill skipped: {}", err),
             }
         }
-        if !batch.is_empty() {
-            let _ = merge_and_write_jsonl(
-                Some(&paths.glucose_jsonl),
-                &readings,
-                &batch,
-                cli.log_max_bytes,
-                cli.log_backups,
-            )?;
-        }
-        if !bolus_batch.is_empty() {
-            let _ = merge_and_write_boluses(
-                Some(&paths.boluses_jsonl),
-                &boluses,
-                &bolus_batch,
-                cli.log_max_bytes,
-                cli.log_backups,
-            )?;
-        }
+        db.commit_history_batch(
+            &batch,
+            &bolus_batch,
+            &fetched_ranges,
+            Some(&pending_gaps),
+            sensor_kind,
+        )?;
         println!("Paired Tandem pump! Run continuous daemon with: sugard --daemon");
         sess.disconnect().await;
         Ok(0)
@@ -415,7 +472,7 @@ async fn run_pair_g7(
     include_current: bool,
     wait_timeout_s: u64,
 ) -> anyhow::Result<i32> {
-    let store = StateStore::new(paths.clone());
+    let db = SugarDb::open(&paths.sugar_db)?;
     let daemon_pid = live_daemon_pid(paths);
 
     if cancel {
@@ -429,15 +486,14 @@ async fn run_pair_g7(
         if !sent_ipc {
             let _ = enqueue_command(&paths.control_dir, &ControlCommand::CancelPair { source: None });
         }
-        let _ = update_state(&paths.state_json, |st| {
-            if let Some(ref mut req) = st.pair_request {
-                if req.is_active() {
-                    req.status = "cancelled".into();
-                    req.message = Some("Cancelled by user".into());
-                    req.updated_utc = Some(fmt_utc(Utc::now()));
-                }
+        if let Some(mut req) = db.load_pair_request().ok().flatten() {
+            if req.is_active() {
+                req.status = "cancelled".into();
+                req.message = Some("Cancelled by user".into());
+                req.updated_utc = Some(fmt_utc(Utc::now()));
+                let _ = db.save_pair_request(Some(&req));
             }
-        });
+        }
         if !sent_ipc {
             if let Some(pid) = daemon_pid {
                 let _ = send_sighup(pid);
@@ -457,7 +513,7 @@ async fn run_pair_g7(
         return Ok(2);
     }
 
-    let state = store.load_merged();
+    let state = load_state_from_db(&db);
     let (_, _, current_addr) = resolve_saved_sensor(&state, None, None, None);
     let mut exclude_addrs = Vec::new();
     if !include_current {
@@ -466,7 +522,7 @@ async fn run_pair_g7(
         }
     }
 
-    // If daemon holds `daemon.lock`, submit via atomic control/ file + SIGHUP.
+    // If daemon holds `daemon.lock`, submit via IPC / atomic control/ file + SIGHUP.
     if let Some(pid) = daemon_pid {
         let cmd = new_pair_g7_command(code.clone(), exclude_addrs.clone());
         let requested_utc = match &cmd {
@@ -483,7 +539,7 @@ async fn run_pair_g7(
             paired_name: None,
             updated_utc: Some(requested_utc.clone()),
         };
-        update_state(&paths.state_json, |st| st.pair_request = Some(req))?;
+        db.save_pair_request(Some(&req))?;
         let sent_ipc = paths.ipc_socket.exists()
             && send_ipc_request(
                 &paths.ipc_socket,
@@ -507,8 +563,7 @@ async fn run_pair_g7(
         let deadline = Instant::now() + Duration::from_secs(wait_timeout_s.max(30));
         let mut last_msg = String::new();
         loop {
-            let st = load_state(&paths.state_json);
-            if let Some(ref pr) = st.pair_request {
+            if let Some(pr) = db.load_pair_request().ok().flatten() {
                 if pr.requested_utc == requested_utc {
                     let msg = pr.message.as_deref().unwrap_or(&pr.status);
                     if msg != last_msg && pr.status != "pending" {
@@ -531,11 +586,12 @@ async fn run_pair_g7(
     }
 
     // No running daemon: pair directly in-process.
+    let creds = CredentialsStore::from_paths(paths);
     let certs = KeksCertBundle::from_json_file(&paths.certs_json)?;
     let conn = Connection::system().await?;
     let agent = BluezPairingAgent::register(conn.clone(), &cli.adapter).await?;
     let mut rejected: HashSet<String> = exclude_addrs.into_iter().collect();
-    let readings = load_jsonl_readings(Some(&paths.glucose_jsonl), true, MAX_MEMORY_READINGS);
+    let readings = db.recent_readings(DASH_MAX_READINGS).unwrap_or_default();
     let empty_gaps = HashSet::new();
     let deadline = Instant::now() + Duration::from_secs(wait_timeout_s.max(30));
     let mut sigint = signal(SignalKind::interrupt())?;
@@ -558,7 +614,8 @@ async fn run_pair_g7(
         let opts = ReadSessionOptions {
             code: &code,
             certs: &certs,
-            state_path: &paths.state_json,
+            db: &db,
+            credentials: &creds,
             force_fresh: true,
             backfill_minutes: 0,
             logged_readings: &readings,
@@ -579,24 +636,12 @@ async fn run_pair_g7(
             }
             Ok(res) if res.just_bonded || res.reading.is_some() => {
                 if let Some(ref reading) = res.reading {
-                    let _ = merge_and_write_jsonl(
-                        Some(&paths.glucose_jsonl),
-                        &readings,
-                        std::slice::from_ref(reading),
-                        cli.log_max_bytes,
-                        cli.log_backups,
-                    )?;
+                    let _ = db.insert_readings(std::slice::from_ref(reading))?;
                     println!("{}", reading.format_line(cli.mmol));
                 }
-                let _ = store.update_devices(|d| {
-                    d.active_sources.insert(sugard::domain::source::SourceKind::G7);
-                    d.active_sensor = Some(dev_addr.clone());
-                });
-                let _ = store.update_legacy_compat(|st| {
-                    st.active_source = Some("g7".into());
-                    st.active_sensor = Some(dev_addr.clone());
-                    st.pair_request = None;
-                });
+                let _ = db.set_active_sensor(&dev_addr);
+                let _ = db.add_active_source(&SourceKind::G7);
+                let _ = db.save_pair_request(None);
                 if let Some(ref old_mac) = current_addr {
                     if !old_mac.eq_ignore_ascii_case(&dev_addr) {
                         let _ = remove_bluez_device(&conn, &cli.adapter, old_mac).await;
@@ -614,7 +659,6 @@ async fn run_pair_g7(
 }
 
 async fn run_watch_dashboard(cli: &Cli, paths: &SugarPaths) -> anyhow::Result<i32> {
-    let store = StateStore::new(paths.clone());
     let is_tty = is_stdout_tty();
     let _alt = AltScreenGuard::enter(is_tty);
 
@@ -622,33 +666,36 @@ async fn run_watch_dashboard(cli: &Cli, paths: &SugarPaths) -> anyhow::Result<i3
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut sigterm = signal(SignalKind::terminate())?;
 
-    let mut last_frame = String::new();
-    let mut last_log_sig = None;
-    let mut last_state_sig = None;
-    let mut last_live_sig = None;
-    let mut last_bolus_sig = None;
+    let mut db_opt: Option<SugarDb> = None;
+    let mut last_ver: Option<i64> = None;
     let mut readings: Vec<G7GlucoseReading> = Vec::new();
     let mut boluses: Vec<BolusEvent> = Vec::new();
-    let mut state = store.load_merged();
+    let mut state = G7State::default();
+    let mut last_frame = String::new();
     let mut force_redraw = false;
 
     loop {
-        let cur_log_sig = file_sig(&paths.glucose_jsonl);
-        if cur_log_sig != last_log_sig {
-            readings = load_jsonl_readings(Some(&paths.glucose_jsonl), true, MAX_MEMORY_READINGS);
-            last_log_sig = cur_log_sig;
+        if db_opt.is_none() && paths.sugar_db.exists() {
+            if let Ok(db) = SugarDb::open_readonly(&paths.sugar_db) {
+                db_opt = Some(db);
+                last_ver = None;
+            }
         }
-        let cur_state_sig = file_sig(&paths.state_json);
-        let cur_live_sig = file_sig(&paths.live_json);
-        if cur_state_sig != last_state_sig || cur_live_sig != last_live_sig {
-            state = store.load_merged();
-            last_state_sig = cur_state_sig;
-            last_live_sig = cur_live_sig;
-        }
-        let cur_bolus_sig = file_sig(&paths.boluses_jsonl);
-        if cur_bolus_sig != last_bolus_sig {
-            boluses = load_boluses(&paths.boluses_jsonl, MAX_MEMORY_BOLUSES);
-            last_bolus_sig = cur_bolus_sig;
+        if let Some(ref db) = db_opt {
+            match db.data_version() {
+                Ok(ver) if last_ver != Some(ver) => {
+                    readings = db.recent_readings(DASH_MAX_READINGS).unwrap_or_default();
+                    boluses = db.recent_boluses(DASH_MAX_BOLUSES).unwrap_or_default();
+                    state = load_state_from_db(db);
+                    last_ver = Some(ver);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    // Database may have been replaced; reopen on next tick.
+                    db_opt = None;
+                    last_ver = None;
+                }
+            }
         }
 
         let (code, target_name, target_addr) = resolve_saved_sensor(
@@ -724,20 +771,41 @@ async fn run(cli: &Cli) -> anyhow::Result<i32> {
                 }
                 run_pair_g7(cli, &paths, code.clone(), *cancel, *include_current, *timeout).await
             }
+            Commands::Export {
+                what,
+                format,
+                since,
+            } => {
+                let since_epoch_s = match since.as_deref() {
+                    Some(raw) => Some(parse_since(raw).map_err(|e| anyhow::anyhow!(e))?),
+                    None => None,
+                };
+                let db = SugarDb::open_readonly(&paths.sugar_db)?;
+                let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+                db.export_to((*what).into(), (*format).into(), since_epoch_s, &mut out)?;
+                out.flush()?;
+                Ok(0)
+            }
         };
     }
 
     if cli.snapshot {
-        let store = StateStore::new(paths.clone());
-        let state = store.load_merged();
+        let (state, readings, boluses) = if paths.sugar_db.exists() {
+            let db = SugarDb::open_readonly(&paths.sugar_db)?;
+            (
+                load_state_from_db(&db),
+                db.recent_readings(DASH_MAX_READINGS).unwrap_or_default(),
+                db.recent_boluses(DASH_MAX_BOLUSES).unwrap_or_default(),
+            )
+        } else {
+            (G7State::default(), Vec::new(), Vec::new())
+        };
         let (code, target_name, target_addr) = resolve_saved_sensor(
             &state,
             cli.code.as_deref(),
             cli.name.as_deref(),
             cli.address.as_deref(),
         );
-        let readings = load_jsonl_readings(Some(&paths.glucose_jsonl), true, MAX_MEMORY_READINGS);
-        let boluses = load_boluses(&paths.boluses_jsonl, MAX_MEMORY_BOLUSES);
         let sensor = target_addr
             .as_deref()
             .and_then(|a| state.sensors.get(a).cloned());
@@ -772,8 +840,6 @@ async fn run(cli: &Cli) -> anyhow::Result<i32> {
         adapter_path: cli.adapter.clone(),
         paths,
         backfill: cli.backfill,
-        log_max_bytes: cli.log_max_bytes,
-        log_backups: cli.log_backups,
         scan_timeout: Duration::from_secs_f64(cli.timeout.max(5.0)),
         force_fresh: cli.fresh,
         refresh_info: cli.refresh_info,

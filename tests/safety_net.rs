@@ -1,18 +1,16 @@
-//! Safety-net characterization tests verifying backward compatibility of on-disk formats,
-//! legacy migration, and deterministic rendering across the re-architecture phases.
-
-use std::fs;
+//! Safety-net characterization tests verifying SQLite persistence round-trips and
+//! deterministic dashboard / bar rendering.
 
 use chrono::{TimeZone, Utc};
 use tempfile::TempDir;
 
 use sugard::bar::{format_widget_for_mode, ShowMode};
 use sugard::dashboard::{render_dashboard, DashboardMeta, DashboardOptions};
+use sugard::domain::pump::PumpTelemetryPatch;
+use sugard::domain::sensor::SensorInfoPatch;
 use sugard::protocol::G7GlucoseReading;
-use sugard::storage::{
-    load_state, merge_and_write_jsonl, repack_jsonl_by_size, state_path_in_dir, BolusEvent,
-    G7State, PumpState, SensorState,
-};
+use sugard::storage::{BolusEvent, G7State, PumpState, SensorState};
+use sugard::store::{SugarDb, SugarPaths};
 
 fn sample_reading(utc: &str, mgdl: u16, ts_s: u32, seq: u32, source: &str) -> G7GlucoseReading {
     G7GlucoseReading {
@@ -40,63 +38,44 @@ fn sample_reading(utc: &str, mgdl: u16, ts_s: u32, seq: u32, source: &str) -> G7
 }
 
 #[test]
-fn safety_state_json_roundtrip_preserves_unknown_fields() {
+fn safety_sqlite_roundtrip_preserves_state_and_gaps() {
     let dir = TempDir::new().unwrap();
-    let path = dir.path().join("state.json");
-    let raw = r#"{
-  "active_source": "tandem",
-  "active_sensor": "AA:BB:CC:DD:EE:FF",
-  "daemon_pid": 424242,
-  "future_top_level": {"hello": "world"},
-  "sensors": {
-    "AA:BB:CC:DD:EE:FF": {
-      "name": "DXCM12",
-      "code": "1234",
-      "saved_key": "00112233445566778899aabbccddeeff",
-      "future_sensor_field": 99
-    }
-  },
-  "pump": {
-    "address": "11:22:33:44:55:66",
-    "name": "tslim X2",
-    "iob_units": 1.25,
-    "iob_updated_utc": "2026-12-20T12:00:00Z",
-    "last_history_seq": 500,
-    "pending_history_gaps": [[400, 410], [450, 455]]
-  }
-}"#;
-    fs::write(&path, raw).unwrap();
+    let paths = SugarPaths::from_data_dir(dir.path());
+    let db = SugarDb::open(&paths.sugar_db).unwrap();
 
-    let st: G7State = load_state(&path);
-    assert_eq!(st.active_source.as_deref(), Some("tandem"));
-    assert_eq!(st.daemon_pid, Some(424242));
-    assert!(st.extra.contains_key("future_top_level"));
-    let sensor = st.sensors.get("AA:BB:CC:DD:EE:FF").unwrap();
-    assert!(sensor.extra.contains_key("future_sensor_field"));
-    let pump = st.pump.as_ref().unwrap();
+    db.set_active_sensor("AA:BB:CC:DD:EE:FF").unwrap();
+    db.set_daemon_pid(Some(424242)).unwrap();
+    db.apply_sensor_patch(
+        "AA:BB:CC:DD:EE:FF",
+        &SensorInfoPatch {
+            name: Some("DXCM12".into()),
+            code: Some("1234".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.record_pump_telemetry(&PumpTelemetryPatch {
+        address: Some("11:22:33:44:55:66".into()),
+        name: Some("tslim X2".into()),
+        iob_units: Some(1.25),
+        iob_updated_utc: Some("2026-12-20T12:00:00Z".into()),
+        updated_utc: Some("2026-12-20T12:00:00Z".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    db.update_history_cursors(&[(490, 500)], Some(&[(400, 410), (450, 455)]), Some("Libre 3+"))
+        .unwrap();
+
+    let ro = SugarDb::open_readonly(&paths.sugar_db).unwrap();
+    assert_eq!(ro.get_active_sensor().unwrap().as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+    assert_eq!(ro.get_daemon_pid().unwrap(), Some(424242));
+    let sensor = ro.load_sensor_state("AA:BB:CC:DD:EE:FF").unwrap().unwrap();
+    assert_eq!(sensor.name.as_deref(), Some("DXCM12"));
+    assert_eq!(sensor.code.as_deref(), Some("1234"));
+    let pump = ro.latest_pump_state(None).unwrap().unwrap();
     assert_eq!(pump.iob_units, Some(1.25));
+    assert_eq!(pump.last_history_seq, Some(500));
     assert_eq!(pump.pending_history_gaps, vec![(400, 410), (450, 455)]);
-
-    sugard::storage::save_state(&path, &st).unwrap();
-    let reloaded_json: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(reloaded_json["future_top_level"]["hello"], "world");
-    assert_eq!(
-        reloaded_json["sensors"]["AA:BB:CC:DD:EE:FF"]["future_sensor_field"],
-        99
-    );
-}
-
-#[test]
-fn safety_legacy_g7_state_migration() {
-    let dir = TempDir::new().unwrap();
-    let legacy = dir.path().join("g7_state.json");
-    fs::write(&legacy, r#"{"active_sensor":"AA:BB:CC:DD:EE:FF","sensors":{}}"#).unwrap();
-
-    let resolved = state_path_in_dir(dir.path());
-    assert_eq!(resolved, dir.path().join("state.json"));
-    assert!(resolved.exists());
-    assert!(!legacy.exists());
 }
 
 #[test]
@@ -178,17 +157,20 @@ fn safety_dashboard_and_bar_deterministic_output() {
 }
 
 #[test]
-fn safety_jsonl_write_roll_and_repack() {
+fn safety_sqlite_insert_dedup_and_chronological_order() {
     let dir = TempDir::new().unwrap();
-    let log = dir.path().join("glucose.jsonl");
+    let db = SugarDb::open(&dir.path().join("sugar.db")).unwrap();
     let r1 = sample_reading("2026-12-20T11:50:00Z", 110, 1000, 1, "live");
     let r2 = sample_reading("2026-12-20T11:55:00Z", 115, 1300, 2, "live");
     let r3 = sample_reading("2026-12-20T12:00:00Z", 120, 1600, 3, "live");
 
-    let mem = merge_and_write_jsonl(Some(&log), &[], &[r1, r2, r3], 0, 5).unwrap();
-    assert_eq!(mem.len(), 3);
-    let moved = repack_jsonl_by_size(&log, 450, 5).unwrap();
-    assert!(moved >= 1);
-    assert!(log.exists());
-    assert!(dir.path().join("glucose.jsonl.1").exists());
+    let inserted = db.insert_readings(&[r3, r1, r2.clone()]).unwrap();
+    assert_eq!(inserted.len(), 3);
+    assert!(db.insert_readings(&[r2]).unwrap().is_empty());
+
+    let recent = db.recent_readings(10).unwrap();
+    assert_eq!(recent.len(), 3);
+    assert_eq!(recent[0].glucose_mgdl, Some(110));
+    assert_eq!(recent[1].glucose_mgdl, Some(115));
+    assert_eq!(recent[2].glucose_mgdl, Some(120));
 }

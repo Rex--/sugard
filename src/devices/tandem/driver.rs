@@ -8,70 +8,46 @@ use tracing::{error, info, warn};
 
 use crate::ble::BleError;
 use crate::devices::tandem::scheduler::{HistoryAction, HistoryScheduler};
+use crate::devices::tandem::session::{is_tandem_adv, TandemSession};
 use crate::devices::{
     CancelToken, HistoryCursorUpdate, LinkStatus, PairingProgress, Source, SourceCommand,
     SourceCtx, SourceError, SourceEvent,
 };
+use crate::domain::gaps::add_history_gap;
 use crate::domain::pump::BolusEvent;
 use crate::domain::source::{ReadingOrigin, SourceKind};
 use crate::protocol::{fmt_utc, parse_utc, G7GlucoseReading};
-use crate::devices::tandem::session::{is_tandem_adv, TandemSession};
 
 #[derive(Default)]
 pub struct PendingBatch {
     readings: Vec<G7GlucoseReading>,
     boluses: Vec<BolusEvent>,
     chunks: usize,
-    earliest_seq: Option<u32>,
-    earliest_utc: Option<String>,
+    fetched_ranges: Vec<(u32, u32)>,
     pending_gaps: Option<Vec<(u32, u32)>>,
     sensor_kind: Option<String>,
 }
 
 impl PendingBatch {
-    async fn flush(&mut self, events: &mpsc::Sender<SourceEvent>, idle_after: bool) {
-        if !self.readings.is_empty() {
-            let items = std::mem::take(&mut self.readings);
-            let _ = events
-                .send(SourceEvent::Readings {
-                    source: SourceKind::Tandem,
-                    items,
-                    origin: ReadingOrigin::PumpHistory,
-                })
-                .await;
-        }
-        if !self.boluses.is_empty() {
-            let items = std::mem::take(&mut self.boluses);
-            let _ = events
-                .send(SourceEvent::Boluses {
-                    source: SourceKind::Tandem,
-                    items,
-                })
-                .await;
-        }
-        if self.earliest_seq.is_some()
-            || self.earliest_utc.is_some()
+    async fn flush(&mut self, events: &mpsc::Sender<SourceEvent>) {
+        if !self.readings.is_empty()
+            || !self.boluses.is_empty()
+            || !self.fetched_ranges.is_empty()
             || self.pending_gaps.is_some()
             || self.sensor_kind.is_some()
         {
             let _ = events
-                .send(SourceEvent::HistoryCursor(HistoryCursorUpdate::Tandem {
-                    last_seq: None,
-                    earliest_seq: self.earliest_seq.take(),
-                    earliest_utc: self.earliest_utc.take(),
+                .send(SourceEvent::HistoryBatch {
+                    source: SourceKind::Tandem,
+                    readings: std::mem::take(&mut self.readings),
+                    boluses: std::mem::take(&mut self.boluses),
+                    fetched_ranges: std::mem::take(&mut self.fetched_ranges),
                     pending_gaps: self.pending_gaps.take(),
                     sensor_kind: self.sensor_kind.take(),
-                }))
-                .await;
-        }
-        self.chunks = 0;
-        if idle_after {
-            let _ = events
-                .send(SourceEvent::BackfillIdle {
-                    source: SourceKind::Tandem,
                 })
                 .await;
         }
+        self.chunks = 0;
     }
 }
 
@@ -101,7 +77,6 @@ impl Source for TandemDriver {
         mut commands: mpsc::Receiver<SourceCommand>,
         shutdown: CancelToken,
     ) -> Result<(), SourceError> {
-        let state_path = ctx.state_store.paths.state_json.clone();
         let mut force_fresh = ctx.force_fresh;
         let mut force_refresh_info = ctx.refresh_info;
         let mut pending_pair_code: Option<String> = None;
@@ -148,16 +123,16 @@ impl Source for TandemDriver {
                     _ => {}
                 }
             }
-            let st_now = ctx.state_store.load_merged();
+            let pump_now = ctx.db.latest_pump_state(None).ok().flatten();
             let saved_addr = ctx
                 .addr_override
                 .clone()
-                .or_else(|| st_now.pump.as_ref().and_then(|p| p.address.clone()))
+                .or_else(|| pump_now.as_ref().and_then(|p| p.address.clone()))
                 .map(|a| a.to_uppercase());
             let saved_name = ctx
                 .name_override
                 .clone()
-                .or_else(|| st_now.pump.as_ref().and_then(|p| p.name.clone()));
+                .or_else(|| pump_now.as_ref().and_then(|p| p.name.clone()));
 
             let _ = events
                 .send(SourceEvent::Link {
@@ -311,7 +286,10 @@ impl Source for TandemDriver {
             let auth_code = pending_pair_code
                 .as_deref()
                 .or(ctx.code_override.as_deref());
-            if let Err(err) = sess.authenticate(auth_code, &state_path, force_fresh).await {
+            if let Err(err) = sess
+                .authenticate(auth_code, &ctx.credentials, force_fresh)
+                .await
+            {
                 error!("Tandem auth failed: {}", err);
                 let is_hard_auth = matches!(err, BleError::Auth(_));
                 if pair_active && is_hard_auth {
@@ -376,10 +354,10 @@ impl Source for TandemDriver {
 
             let need_ver = force_refresh_info
                 || ctx
-                    .state_store
-                    .load_merged()
-                    .pump
-                    .as_ref()
+                    .db
+                    .latest_pump_state(None)
+                    .ok()
+                    .flatten()
                     .and_then(|p| p.serial_num)
                     .is_none();
             force_refresh_info = false;
@@ -403,7 +381,7 @@ impl Source for TandemDriver {
             let mut pump_time_s = snap.pump_time_s;
             let mut pump_time_utc = snap.pump_time_utc;
 
-            let cached_pump = ctx.state_store.load_merged().pump;
+            let cached_pump = ctx.db.latest_pump_state(None).ok().flatten();
             let mut sched = HistoryScheduler::new(
                 ctx.backfill,
                 None,
@@ -420,11 +398,6 @@ impl Source for TandemDriver {
                 .and_then(|p| p.earliest_history_utc.clone());
 
             if ctx.backfill.is_enabled() {
-                let _ = events
-                    .send(SourceEvent::BackfillBusy {
-                        source: SourceKind::Tandem,
-                    })
-                    .await;
                 let mut h_status_last_seq: Option<u32> = None;
                 if let Ok(h_status) = sess.query_history_log_status().await {
                     if h_status.num_entries > 0 && h_status.last_seq >= h_status.first_seq {
@@ -432,9 +405,7 @@ impl Source for TandemDriver {
                         if sched.prune_expired_gaps(h_status.first_seq) {
                             let _ = events
                                 .send(SourceEvent::HistoryCursor(HistoryCursorUpdate::Tandem {
-                                    last_seq: None,
-                                    earliest_seq: None,
-                                    earliest_utc: None,
+                                    fetched_ranges: Vec::new(),
                                     pending_gaps: Some(sched.pending_gaps.clone()),
                                     sensor_kind: None,
                                 }))
@@ -467,47 +438,32 @@ impl Source for TandemDriver {
                             let age = pump_time_s.saturating_sub(ts) as i64;
                             fmt_utc(pump_time_utc - chrono::Duration::seconds(age))
                         });
-                        let mut new_earliest_utc = None;
                         if let Some(fs) = sync.first_seq {
                             let prev = sched.hist_earliest_seq;
                             let updated = prev.map_or(fs, |p| p.min(fs));
-                            if prev.is_none_or(|p| fs < p) {
-                                new_earliest_utc = sync_min_utc;
-                                if new_earliest_utc.is_some() {
-                                    h_earliest_utc = new_earliest_utc.clone();
-                                }
+                            if prev.is_none_or(|p| fs < p) && sync_min_utc.is_some() {
+                                h_earliest_utc = sync_min_utc;
                             }
                             sched.hist_earliest_seq = Some(updated);
                         }
-                        if sync.last_seq.is_some()
-                            || sync.first_seq.is_some()
-                            || sync.sensor_kind.is_some()
+                        let mut fetched_ranges = Vec::new();
+                        if let (Some(fs), Some(ls)) = (sync.first_seq, sync.last_seq) {
+                            add_history_gap(&mut fetched_ranges, fs, ls);
+                        }
+                        if !sync.readings.is_empty()
+                            || !sync.boluses.is_empty()
+                            || !fetched_ranges.is_empty()
                             || !added_gaps.is_empty()
+                            || sync.sensor_kind.is_some()
                         {
                             let _ = events
-                                .send(SourceEvent::HistoryCursor(HistoryCursorUpdate::Tandem {
-                                    last_seq: sched.last_history_seq,
-                                    earliest_seq: sched.hist_earliest_seq,
-                                    earliest_utc: new_earliest_utc,
+                                .send(SourceEvent::HistoryBatch {
+                                    source: SourceKind::Tandem,
+                                    readings: sync.readings,
+                                    boluses: sync.boluses,
+                                    fetched_ranges,
                                     pending_gaps: Some(sched.pending_gaps.clone()),
                                     sensor_kind: sync.sensor_kind.map(str::to_string),
-                                }))
-                                .await;
-                        }
-                        if !sync.readings.is_empty() {
-                            let _ = events
-                                .send(SourceEvent::Readings {
-                                    source: SourceKind::Tandem,
-                                    items: sync.readings,
-                                    origin: ReadingOrigin::PumpHistory,
-                                })
-                                .await;
-                        }
-                        if !sync.boluses.is_empty() {
-                            let _ = events
-                                .send(SourceEvent::Boluses {
-                                    source: SourceKind::Tandem,
-                                    items: sync.boluses,
                                 })
                                 .await;
                         }
@@ -519,9 +475,7 @@ impl Source for TandemDriver {
                             if last > prev && sched.queue_gap(prev + 1, last) {
                                 let _ = events
                                     .send(SourceEvent::HistoryCursor(HistoryCursorUpdate::Tandem {
-                                        last_seq: None,
-                                        earliest_seq: None,
-                                        earliest_utc: None,
+                                        fetched_ranges: Vec::new(),
                                         pending_gaps: Some(sched.pending_gaps.clone()),
                                         sensor_kind: None,
                                     }))
@@ -565,14 +519,6 @@ impl Source for TandemDriver {
                 None => false,
             };
 
-            if !sched.should_hold_rollover() {
-                let _ = events
-                    .send(SourceEvent::BackfillIdle {
-                        source: SourceKind::Tandem,
-                    })
-                    .await;
-            }
-
             if ctx.once {
                 sess.disconnect().await;
                 break 'outer;
@@ -592,7 +538,7 @@ impl Source for TandemDriver {
 
             loop {
                 if *disc_rx.borrow() {
-                    pending.flush(&events, false).await;
+                    pending.flush(&events).await;
                     warn!("Tandem pump disconnected; reconnecting in 5s...");
                     break;
                 }
@@ -601,7 +547,7 @@ impl Source for TandemDriver {
                 tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => {
-                        pending.flush(&events, false).await;
+                        pending.flush(&events).await;
                         sess.disconnect().await;
                         break 'outer;
                     }
@@ -628,7 +574,7 @@ impl Source for TandemDriver {
                                 }
                             }
                             SourceCommand::PairPump { code, .. } => {
-                                pending.flush(&events, false).await;
+                                pending.flush(&events).await;
                                 pending_pair_code = Some(code.clone());
                                 pair_active = true;
                                 force_fresh = true;
@@ -666,14 +612,14 @@ impl Source for TandemDriver {
                     }
                     _ = disc_rx.changed() => {
                         if *disc_rx.borrow() {
-                            pending.flush(&events, false).await;
+                            pending.flush(&events).await;
                             warn!("Tandem pump disconnected; reconnecting in 5s...");
                             break;
                         }
                     }
                     maybe_qe = sess.qe_rx.recv() => {
                         let Some(raw_qe) = maybe_qe else {
-                            pending.flush(&events, false).await;
+                            pending.flush(&events).await;
                             break;
                         };
                         match sess.handle_qualifying_event(&raw_qe).await {
@@ -696,7 +642,7 @@ impl Source for TandemDriver {
                                 }
                             }
                             Err(err) => {
-                                pending.flush(&events, false).await;
+                                pending.flush(&events).await;
                                 warn!("Tandem QE error: {}; reconnecting...", err);
                                 break;
                             }
@@ -736,45 +682,34 @@ impl Source for TandemDriver {
                                                 .await
                                             {
                                                 let added_gaps = sched.record_forward_sync(&sync);
-                                                let mut updated_earliest = None;
                                                 if let Some(fs) = sync.first_seq {
                                                     if sched.hist_earliest_seq.is_none_or(|p| fs < p) {
                                                         sched.hist_earliest_seq = Some(fs);
-                                                        updated_earliest = Some(fs);
                                                     }
                                                 }
-                                                if sync.last_seq.is_some()
-                                                    || updated_earliest.is_some()
+                                                let mut fetched_ranges = Vec::new();
+                                                if let (Some(fs), Some(ls)) = (sync.first_seq, sync.last_seq) {
+                                                    add_history_gap(&mut fetched_ranges, fs, ls);
+                                                }
+                                                if !sync.readings.is_empty()
+                                                    || !sync.boluses.is_empty()
+                                                    || !fetched_ranges.is_empty()
                                                     || !added_gaps.is_empty()
                                                 {
-                                                    let _ = events.send(SourceEvent::HistoryCursor(
-                                                        HistoryCursorUpdate::Tandem {
-                                                            last_seq: sched.last_history_seq,
-                                                            earliest_seq: updated_earliest,
-                                                            earliest_utc: None,
-                                                            pending_gaps: Some(sched.pending_gaps.clone()),
-                                                            sensor_kind: sync.sensor_kind.map(str::to_string),
-                                                        },
-                                                    )).await;
-                                                }
-                                                if !sync.readings.is_empty() {
-                                                    let _ = events.send(SourceEvent::Readings {
+                                                    let _ = events.send(SourceEvent::HistoryBatch {
                                                         source: SourceKind::Tandem,
-                                                        items: sync.readings,
-                                                        origin: ReadingOrigin::PumpHistory,
-                                                    }).await;
-                                                }
-                                                if !sync.boluses.is_empty() {
-                                                    let _ = events.send(SourceEvent::Boluses {
-                                                        source: SourceKind::Tandem,
-                                                        items: sync.boluses,
+                                                        readings: sync.readings,
+                                                        boluses: sync.boluses,
+                                                        fetched_ranges,
+                                                        pending_gaps: Some(sched.pending_gaps.clone()),
+                                                        sensor_kind: sync.sensor_kind.map(str::to_string),
                                                     }).await;
                                                 }
                                             }
                                         }
                                     }
                                     Err(err) => {
-                                        pending.flush(&events, false).await;
+                                        pending.flush(&events).await;
                                         warn!("Periodic Tandem poll failed ({}); reconnecting...", err);
                                         break;
                                     }
@@ -790,7 +725,7 @@ impl Source for TandemDriver {
                                                 dropped
                                             );
                                             pending.pending_gaps = Some(sched.pending_gaps.clone());
-                                            pending.flush(&events, !sched.should_hold_rollover()).await;
+                                            pending.flush(&events).await;
                                         } else {
                                             warn!(
                                                 "Empty HistoryLog gap chunk {}..={} (attempt {}/3)",
@@ -802,6 +737,7 @@ impl Source for TandemDriver {
                                         let got_lo = part.first_seq.unwrap_or(gap_lo.max(expected_lo));
                                         let got_hi = part.last_seq.unwrap_or(gap_hi);
                                         sched.mark_gap_resolved(got_lo, got_hi);
+                                        add_history_gap(&mut pending.fetched_ranges, got_lo, got_hi);
                                         pending.readings.extend(part.readings);
                                         pending.boluses.extend(part.boluses);
                                         if let Some(kind) = part.sensor_kind {
@@ -818,14 +754,14 @@ impl Source for TandemDriver {
                                                 pending.chunks,
                                                 sched.pending_gaps.len()
                                             );
-                                            pending.flush(&events, !sched.should_hold_rollover()).await;
+                                            pending.flush(&events).await;
                                             if all_done {
                                                 info!("Tandem HistoryLog gap fill complete");
                                             }
                                         }
                                     }
                                     Err(err) => {
-                                        pending.flush(&events, false).await;
+                                        pending.flush(&events).await;
                                         warn!("Tandem gap fill paused: {}; reconnecting...", err);
                                         break;
                                     }
@@ -837,7 +773,6 @@ impl Source for TandemDriver {
                                     Ok(part) if part.fetched_count == 0 => {
                                         if sched.record_deep_empty(expected_lo) {
                                             let new_earliest = sched.hist_earliest_seq.unwrap_or(expected_lo);
-                                            pending.earliest_seq = Some(new_earliest);
                                             let first = sched.hist_first_seq.unwrap_or(new_earliest);
                                             warn!(
                                                 "Skipping empty HistoryLog range {}..={} after repeated empty responses",
@@ -845,10 +780,8 @@ impl Source for TandemDriver {
                                             );
                                             if new_earliest <= first {
                                                 sched.reached_target = true;
-                                                pending.flush(&events, !sched.should_hold_rollover()).await;
-                                            } else {
-                                                pending.flush(&events, false).await;
                                             }
+                                            pending.flush(&events).await;
                                         } else {
                                             warn!(
                                                 "Empty HistoryLog chunk {}..={} (attempt {}/3); backing off",
@@ -864,31 +797,18 @@ impl Source for TandemDriver {
                                                     "Queued skipped upper HistoryLog range {}..={} from deep backfill chunk",
                                                     got_hi + 1, chunk_hi
                                                 );
-                                                let _ = events.send(SourceEvent::HistoryCursor(
-                                                    HistoryCursorUpdate::Tandem {
-                                                        last_seq: None,
-                                                        earliest_seq: None,
-                                                        earliest_utc: None,
-                                                        pending_gaps: Some(sched.pending_gaps.clone()),
-                                                        sensor_kind: None,
-                                                    },
-                                                )).await;
+                                                pending.pending_gaps = Some(sched.pending_gaps.clone());
                                             }
                                         }
                                         let new_earliest = part.first_seq.unwrap_or(expected_lo);
+                                        let got_hi = part.last_seq.unwrap_or(chunk_hi);
+                                        add_history_gap(&mut pending.fetched_ranges, new_earliest, got_hi);
                                         pending.readings.extend(part.readings);
                                         pending.boluses.extend(part.boluses);
                                         if let Some(kind) = part.sensor_kind {
                                             pending.sensor_kind = Some(kind.to_string());
                                         }
-                                        if let Some(min_ts) = part.min_pump_ts {
-                                            let age = pump_time_s.saturating_sub(min_ts) as i64;
-                                            pending.earliest_utc = Some(fmt_utc(
-                                                pump_time_utc - chrono::Duration::seconds(age),
-                                            ));
-                                        }
                                         sched.hist_earliest_seq = Some(new_earliest);
-                                        pending.earliest_seq = Some(new_earliest);
                                         pending.chunks += 1;
 
                                         let first = sched.hist_first_seq.unwrap_or(new_earliest);
@@ -896,14 +816,14 @@ impl Source for TandemDriver {
                                             || sched.check_reached_cutoff(pump_time_s, part.min_pump_ts);
                                         if done {
                                             sched.reached_target = true;
-                                            pending.flush(&events, !sched.should_hold_rollover()).await;
+                                            pending.flush(&events).await;
                                             info!("Tandem HistoryLog backfill reached seq {}", new_earliest);
                                         } else if pending.chunks >= 10 {
-                                            pending.flush(&events, false).await;
+                                            pending.flush(&events).await;
                                         }
                                     }
                                     Err(err) => {
-                                        pending.flush(&events, false).await;
+                                        pending.flush(&events).await;
                                         warn!("Tandem deep backfill paused ({}); reconnecting...", err);
                                         break;
                                     }

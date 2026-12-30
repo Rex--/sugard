@@ -1,10 +1,8 @@
-//! Minimal Polybar / i3bar / i3blocks / i3status-rust widget for Dexcom G7 glucose readings.
+//! Minimal Polybar / i3bar / i3blocks / i3status-rust widget for glucose & pump IOB.
 //!
-//! Reads the tail of `captures/glucose.jsonl` (falling back to `.1` during rollover) in ~1ms
-//! and outputs the latest glucose value + trend arrow with range & staleness coloring.
+//! Reads the latest reading and pump telemetry directly from `sugar.db` in read-only WAL mode.
 
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -13,11 +11,10 @@ use serde_json::{json, Value};
 
 use crate::protocol::{
     is_expired_state, is_failed_state, is_stopped_state, is_temp_issue_state,
-    is_terminal_sensor_state, is_warmup_state, parse_utc, warmup_remaining_seconds,
-    G7GlucoseReading,
+    is_warmup_state, parse_utc, warmup_remaining_seconds, G7GlucoseReading,
 };
-use crate::storage::{rotated_log_path, G7State, PumpState};
-use crate::store::load_bar_state;
+use crate::storage::{G7State, PumpState};
+use crate::store::SugarDb;
 
 // Catppuccin-friendly high-contrast hex colors (re-exported from canonical domain definitions)
 pub use crate::domain::glucose::{
@@ -63,63 +60,41 @@ pub struct WidgetData {
     pub segments: Vec<(String, &'static str, bool)>,
 }
 
-fn read_tail_records(path: &Path, tail_lines: usize) -> Vec<G7GlucoseReading> {
-    if !path.exists() {
-        return Vec::new();
-    }
-    let Ok(meta) = fs::metadata(path) else {
-        return Vec::new();
+/// Read `(latest_reading, optional_bar_state)` from `sugar.db` strictly read-only.
+pub fn read_bar_snapshot(
+    db_path: &Path,
+    need_reading: bool,
+    need_state: bool,
+) -> (Option<G7GlucoseReading>, Option<G7State>) {
+    let Ok(db) = SugarDb::open_readonly(db_path) else {
+        return (None, None);
     };
-    let Ok(mut file) = File::open(path) else {
-        return Vec::new();
-    };
-
-    let size = meta.len();
-    let mut buf = Vec::new();
-    if size > 65_536 {
-        if file.seek(SeekFrom::Start(size - 65_536)).is_ok() {
-            let mut reader = BufReader::new(file);
-            let mut discard = String::new();
-            let _ = reader.read_line(&mut discard);
-            let _ = reader.read_to_end(&mut buf);
-        }
+    let reading = if need_reading {
+        db.latest_reading().ok().flatten()
     } else {
-        let _ = file.read_to_end(&mut buf);
-    }
-
-    let text = String::from_utf8_lossy(&buf);
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(tail_lines);
-    let mut records = Vec::new();
-    for line in &lines[start..] {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(rec) = serde_json::from_str::<G7GlucoseReading>(trimmed) {
-            let meaningful_state = is_warmup_state(rec.state_code)
-                || is_terminal_sensor_state(rec.state_code)
-                || is_temp_issue_state(rec.state_code);
-            if rec.glucose_mgdl.is_some() || meaningful_state {
-                records.push(rec);
-            }
-        }
-    }
-    records
-}
-
-/// Return the chronologically newest valid glucose record from the JSONL log (falls back to `.1` during rollover).
-pub fn read_latest_reading(jsonl_path: &Path, tail_lines: usize) -> Option<G7GlucoseReading> {
-    let mut records = read_tail_records(jsonl_path, tail_lines);
-    if records.is_empty() {
-        let prev = rotated_log_path(jsonl_path, 1);
-        records = read_tail_records(&prev, tail_lines);
-    }
-    records.into_iter().max_by(|a, b| {
-        a.effective_utc()
-            .cmp(b.effective_utc())
-            .then_with(|| a.effective_reading_ts().cmp(&b.effective_reading_ts()))
-    })
+        None
+    };
+    let state = if need_state {
+        let pump = db.latest_pump_state(None).ok().flatten();
+        let srcs = db.active_sources().unwrap_or_default();
+        let active_source = if srcs.contains(&crate::domain::source::SourceKind::Tandem)
+            && pump.is_some()
+        {
+            Some("tandem".to_string())
+        } else if srcs.contains(&crate::domain::source::SourceKind::G7) {
+            Some("g7".to_string())
+        } else {
+            srcs.iter().next().map(|s| s.to_string())
+        };
+        Some(G7State {
+            active_source,
+            pump,
+            ..Default::default()
+        })
+    } else {
+        None
+    };
+    (reading, state)
 }
 
 /// Compute text, color, urgency, and state for the latest glucose reading.
@@ -407,11 +382,10 @@ pub fn format_polybar(widget: &WidgetData) -> String {
 
 /// Wrap an `i3status` JSON stream and prepend the glucose / IOB block to every update.
 pub fn run_i3status_wrapper(
-    jsonl_path: &Path,
-    state_path: &Path,
+    db_path: &Path,
     show: ShowMode,
     i3status_config: Option<&str>,
-    stale_minutes: f64,
+    stale_minutes: Option<f64>,
     iob_stale_minutes: f64,
     use_mmol: bool,
 ) -> anyhow::Result<i32> {
@@ -428,14 +402,12 @@ pub fn run_i3status_wrapper(
     let mut reader = BufReader::new(stdout);
     let mut out = std::io::stdout().lock();
 
-    // Line 1: header {"version": 1}
     let mut header = String::new();
     if reader.read_line(&mut header)? == 0 {
         return Ok(child.wait()?.code().unwrap_or(0));
     }
     out.write_all(header.as_bytes())?;
 
-    // Line 2: opening '['
     let mut opening = String::new();
     if reader.read_line(&mut opening)? == 0 {
         return Ok(child.wait()?.code().unwrap_or(0));
@@ -452,24 +424,29 @@ pub fn run_i3status_wrapper(
             ("", trimmed)
         };
         if let Ok(Value::Array(mut blocks)) = serde_json::from_str::<Value>(body) {
-            let rec = if show != ShowMode::Iob {
-                read_latest_reading(jsonl_path, 128)
+            let (rec, st) = read_bar_snapshot(
+                db_path,
+                show != ShowMode::Iob,
+                show != ShowMode::Cgm || stale_minutes.is_none(),
+            );
+            let sensor_type = st
+                .as_ref()
+                .and_then(|s| s.pump.as_ref())
+                .and_then(|p| p.cgm_sensor_type.as_deref());
+            let stale_min =
+                stale_minutes.unwrap_or_else(|| default_stale_minutes_for_sensor(sensor_type));
+            let iob_stale = if stale_min == 0.0 {
+                0.0
             } else {
-                None
+                iob_stale_minutes
             };
-            let st = if show != ShowMode::Cgm {
-                Some(load_bar_state(state_path))
-            } else {
-                None
-            };
-            let stale_min = stale_minutes;
             let widget = format_widget_for_mode(
                 rec.as_ref(),
                 st.as_ref(),
                 show,
                 None,
                 stale_min,
-                iob_stale_minutes,
+                iob_stale,
                 use_mmol,
             );
             blocks.insert(0, make_i3bar_block(&widget));

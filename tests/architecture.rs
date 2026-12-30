@@ -1,5 +1,6 @@
-//! Architecture verification tests: indexed dedup, S2 StateStore locking, GattLink allowlist,
-//! DiscoveryRefCounter, pure schedulers, control plane, daemon lockfile, and multi-source runtime.
+//! Architecture verification tests: indexed dedup, SQLite `SugarDb` / `CredentialsStore`,
+//! GattLink allowlist, DiscoveryRefCounter, pure schedulers, control plane, daemon lockfile,
+//! and multi-source runtime.
 
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
@@ -24,9 +25,7 @@ use sugard::domain::pump::{BolusEvent, PumpTelemetryPatch};
 use sugard::domain::source::{ReadingOrigin, SourceKind};
 use sugard::protocol::G7GlucoseReading;
 use sugard::storage::BackfillMode;
-use sugard::store::{
-    is_lock_held, load_bar_state, BolusLogStore, FileLock, GlucoseLogStore, StateStore, SugarPaths,
-};
+use sugard::store::{is_lock_held, CredentialsStore, FileLock, SugarDb, SugarPaths};
 use sugard::devices::tandem::session::TandemHistorySync;
 use sugard::transport::bluez::{DiscoveryRefCounter, TANDEM_LINK_SPEC};
 use sugard::transport::{FakeLink, Link, TransportError};
@@ -136,13 +135,14 @@ fn indexed_dedup_matches_linear_reference() {
 }
 
 #[test]
-fn state_store_split_migration_permissions_and_concurrent_updates() {
+fn credentials_permissions_and_concurrent_sqlite_gap_updates() {
     let dir = TempDir::new().unwrap();
     let paths = SugarPaths::from_data_dir(dir.path());
-    let store = StateStore::new(paths.clone());
+    let creds = CredentialsStore::from_paths(&paths);
+    let db = SugarDb::open(&paths.sugar_db).unwrap();
 
-    store
-        .update_credentials(|c| {
+    creds
+        .update(|c| {
             c.pump_pairing_code = Some("123456".into());
             c.pump_derived_secret = Some("deadbeef".into());
         })
@@ -161,30 +161,26 @@ fn state_store_split_migration_permissions_and_concurrent_updates() {
         iob_updated_utc: Some("2026-12-20T12:00:00Z".into()),
         ..Default::default()
     };
-    store.apply_pump_patch(&patch).unwrap();
-    assert!(paths.live_json.exists());
-    assert!(paths.state_json.exists());
+    db.record_pump_telemetry(&patch).unwrap();
+    assert!(paths.sugar_db.exists());
 
-    let bar_st = load_bar_state(&paths.state_json);
-    assert_eq!(bar_st.active_source.as_deref(), Some("tandem"));
-    assert_eq!(bar_st.pump.unwrap().iob_units, Some(1.75));
+    let pump = db.latest_pump_state(None).unwrap().unwrap();
+    assert!(db.active_sources().unwrap().contains(&SourceKind::Tandem));
+    assert_eq!(pump.iob_units, Some(1.75));
 
-    // Concurrent updates across 8 threads must not lose any gap insertions.
+    // Concurrent updates across 8 threads must not lose any fetched range insertions.
     let mut handles = Vec::new();
     for i in 0..8u32 {
-        let s = store.clone();
+        let d = db.clone();
         handles.push(thread::spawn(move || {
-            s.update_devices(|d| {
-                d.pending_history_gaps.push((i * 10, i * 10 + 1));
-            })
-            .unwrap();
+            d.update_history_cursors(&[(i * 10, i * 10 + 1)], None, None)
+                .unwrap();
         }));
     }
     for h in handles {
         h.join().unwrap();
     }
-    let devs = store.load_devices();
-    assert_eq!(devs.pending_history_gaps.len(), 8);
+    assert_eq!(db.fetched_seq_ranges().unwrap().len(), 8);
 }
 
 #[tokio::test]
@@ -322,12 +318,10 @@ impl Sink for RecordingSink {
 }
 
 #[tokio::test]
-async fn multi_source_runtime_deduplicates_and_holds_rollover() {
+async fn multi_source_runtime_deduplicates_and_commits_to_sqlite() {
     let dir = TempDir::new().unwrap();
     let paths = SugarPaths::from_data_dir(dir.path());
-    let store = StateStore::new(paths.clone());
-    let mut g_log = GlucoseLogStore::open(paths.glucose_jsonl.clone(), 250, 5);
-    let mut b_log = BolusLogStore::open(paths.boluses_jsonl.clone(), 250, 5);
+    let db = SugarDb::open(&paths.sugar_db).unwrap();
     let recent = Arc::new(RwLock::new(Vec::new()));
     let (ev_tx, ev_rx) = mpsc::channel(32);
     let cmd_txs: HashMap<SourceKind, mpsc::Sender<SourceCommand>> = HashMap::new();
@@ -343,8 +337,6 @@ async fn multi_source_runtime_deduplicates_and_holds_rollover() {
         adapter_path: "/org/bluez/hci0".into(),
         paths: paths.clone(),
         backfill: BackfillMode::All,
-        log_max_bytes: 250,
-        log_backups: 5,
         scan_timeout: Duration::from_secs(5),
         force_fresh: false,
         refresh_info: false,
@@ -358,13 +350,6 @@ async fn multi_source_runtime_deduplicates_and_holds_rollover() {
         address: None,
     };
 
-    // Hold rollover while Tandem backfills; emit same reading from BOTH G7 and Tandem.
-    ev_tx
-        .send(SourceEvent::BackfillBusy {
-            source: SourceKind::Tandem,
-        })
-        .await
-        .unwrap();
     let r_g7 = make_reading("2026-12-20T12:00:00Z", Some(128), 1000, Some(1), Some("AA:11"), "live", "g1");
     let r_pump_dup =
         make_reading("2026-12-20T12:00:10Z", Some(128), 59000, Some(900), Some("BB:22"), "pump", "p1");
@@ -413,112 +398,70 @@ async fn multi_source_runtime_deduplicates_and_holds_rollover() {
         })
         .await
         .unwrap();
-    // Drop BackfillIdle triggers repack across 250-byte cap.
-    ev_tx
-        .send(SourceEvent::BackfillIdle {
-            source: SourceKind::Tandem,
-        })
-        .await
-        .unwrap();
     drop(ev_tx);
 
-    run_event_loop(
-        &cfg,
-        &store,
-        &mut g_log,
-        &mut b_log,
-        recent,
-        ev_rx,
-        &cmd_txs,
-        &mut sink,
-        shutdown,
-    )
-    .await;
+    run_event_loop(&cfg, &db, recent, ev_rx, &cmd_txs, &mut sink, shutdown).await;
 
     // Cross-source duplicate collapsed: only 2 readings inserted & emitted to sink!
-    assert_eq!(g_log.readings().len(), 2);
+    assert_eq!(db.count_rows("readings").unwrap(), 2);
     assert_eq!(sink.new_readings, 2);
     assert_eq!(sink.state_updates, 1);
-    assert!(paths.glucose_jsonl.exists());
-    // Repack ran after BackfillIdle lifted the rollover hold.
-    assert!(dir.path().join("logs/glucose.jsonl.1").exists());
-    // Both sources recorded in live.json!
-    let live = store.load_live();
-    assert!(live.active_sources.contains(&SourceKind::Tandem));
-    assert!(live.active_sources.contains(&SourceKind::G7));
+    assert!(paths.sugar_db.exists());
+    // Both sources recorded in SQLite!
+    let active = db.active_sources().unwrap();
+    assert!(active.contains(&SourceKind::Tandem));
+    assert!(active.contains(&SourceKind::G7));
     let _ = Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0);
 }
 
 #[test]
-fn state_store_clears_resolved_gaps_and_compat_does_not_clobber_live() {
+fn sqlite_clears_resolved_gaps_and_preserves_live_telemetry() {
     let dir = TempDir::new().unwrap();
     let paths = SugarPaths::from_data_dir(dir.path());
-    std::fs::write(
-        &paths.state_json,
-        r#"{
-  "active_source": "tandem",
-  "pump": {
-    "address": "AA:BB:CC:DD:EE:FF",
-    "name": "tslim X2",
-    "iob_units": 1.0,
-    "last_history_seq": 500,
-    "earliest_history_seq": 400,
-    "pending_history_gaps": [[100, 120]]
-  }
-}"#,
-    )
+    let db = SugarDb::open(&paths.sugar_db).unwrap();
+
+    db.record_pump_telemetry(&PumpTelemetryPatch {
+        address: Some("AA:BB:CC:DD:EE:FF".into()),
+        name: Some("tslim X2".into()),
+        iob_units: Some(1.0),
+        updated_utc: Some("2026-12-20T12:00:00Z".into()),
+        ..Default::default()
+    })
     .unwrap();
-
-    let store = StateStore::new(paths.clone());
-    store.migrate_if_needed().unwrap();
-
-    // Cursor fields must live in devices.json, not live.json.
-    assert!(store
-        .load_live()
-        .pump
-        .unwrap()
-        .pending_history_gaps
-        .is_empty());
-
-    // Live telemetry patch updates live.json, state.json, and sugarbar view.
-    store
-        .apply_pump_patch(&PumpTelemetryPatch {
-            iob_units: Some(2.35),
-            iob_updated_utc: Some("2026-12-20T12:05:00Z".into()),
-            ..Default::default()
-        })
+    db.update_history_cursors(&[(400, 500)], Some(&[(100, 120)]), None)
         .unwrap();
-    assert_eq!(load_bar_state(&paths.state_json).pump.unwrap().iob_units, Some(2.35));
-    assert_eq!(store.load_merged().pump.unwrap().iob_units, Some(2.35));
 
-    // Add a second active source & link status, then mutate legacy compat field.
-    store
-        .update_live(|live| {
-            live.active_sources.insert(SourceKind::G7);
-            live.link_statuses.insert("tandem".into(), "streaming".into());
-        })
-        .unwrap();
-    store
-        .update_legacy_compat(|st| {
-            st.daemon_pid = Some(9999);
-        })
-        .unwrap();
-    let live_after = store.load_live();
-    assert!(live_after.active_sources.contains(&SourceKind::Tandem));
-    assert!(live_after.active_sources.contains(&SourceKind::G7));
+    // Live telemetry patch updates pump_telemetry without touching pending gaps.
+    db.record_pump_telemetry(&PumpTelemetryPatch {
+        iob_units: Some(2.35),
+        iob_updated_utc: Some("2026-12-20T12:05:00Z".into()),
+        updated_utc: Some("2026-12-20T12:05:00Z".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let p = db.latest_pump_state(None).unwrap().unwrap();
+    assert_eq!(p.iob_units, Some(2.35));
+    assert_eq!(p.pending_history_gaps, vec![(100, 120)]);
+
+    // Add a second active source & link status, then set daemon_pid.
+    db.add_active_source(&SourceKind::G7).unwrap();
+    db.set_link_status(&SourceKind::Tandem, "streaming").unwrap();
+    db.set_daemon_pid(Some(9999)).unwrap();
+
+    let active = db.active_sources().unwrap();
+    assert!(active.contains(&SourceKind::Tandem));
+    assert!(active.contains(&SourceKind::G7));
     assert_eq!(
-        live_after.link_statuses.get("tandem").map(String::as_str),
+        db.link_statuses().unwrap().get("tandem").map(String::as_str),
         Some("streaming")
     );
-    assert_eq!(live_after.pump.unwrap().iob_units, Some(2.35));
+    assert_eq!(db.latest_pump_state(None).unwrap().unwrap().iob_units, Some(2.35));
 
-    // Clearing pending_history_gaps in devices.json must clear it in load_merged().
-    store
-        .update_devices(|d| d.pending_history_gaps.clear())
-        .unwrap();
-    assert!(store
-        .load_merged()
-        .pump
+    // Clearing pending_history_gaps persists across reads.
+    db.update_history_cursors(&[], Some(&[]), None).unwrap();
+    assert!(db
+        .latest_pump_state(None)
+        .unwrap()
         .unwrap()
         .pending_history_gaps
         .is_empty());
