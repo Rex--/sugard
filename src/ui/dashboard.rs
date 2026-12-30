@@ -355,9 +355,9 @@ fn build_tir_bar_segments(stats: &GlucoseStats24h, bar_w: usize) -> Vec<(Option<
     while total < bar_w {
         let mut best_i = 0;
         let mut best_f = -1.0;
-        for i in 0..4 {
-            if fracs[i] > best_f {
-                best_f = fracs[i];
+        for (i, &frac) in fracs.iter().enumerate() {
+            if frac > best_f {
+                best_f = frac;
                 best_i = i;
             }
         }
@@ -532,6 +532,7 @@ fn build_x_axis(
     slots: usize,
     axis_prefix_len: usize,
     bolus_slots: &[Option<bool>],
+    step_s: i64,
     use_color: bool,
 ) -> (String, String) {
     if slots == 0 {
@@ -541,13 +542,21 @@ fn build_x_axis(
     let mut labels = vec![' '; slots];
 
     let mut ticks: Vec<(usize, String)> = vec![(slots - 1, "now".to_string())];
-    if slots >= 13 {
-        for h in 1..=((slots - 1) / 12) {
-            let idx = (slots - 1) - h * 12;
+    let slots_per_hour = (3600 / step_s.max(60)) as usize;
+    let step_mins = (step_s.max(60) / 60) as usize;
+    if slots > slots_per_hour {
+        for h in 1..=((slots - 1) / slots_per_hour) {
+            let idx = (slots - 1) - h * slots_per_hour;
             ticks.push((idx, format!("{h}h ago")));
         }
+    } else if step_s <= 60 && slots >= 20 {
+        let quarter = (slots - 1) / 15;
+        for q in 1..=quarter {
+            let idx = (slots - 1) - q * 15;
+            ticks.push((idx, format!("{}m ago", q * 15)));
+        }
     } else if slots >= 6 {
-        ticks.push((0, format!("{}m ago", (slots - 1) * 5)));
+        ticks.push((0, format!("{}m ago", (slots - 1) * step_mins)));
     }
 
     let mut occupied: HashSet<usize> = HashSet::new();
@@ -577,8 +586,8 @@ fn build_x_axis(
         }
     }
 
-    let has_manual = bolus_slots.iter().any(|b| *b == Some(false));
-    let has_auto = bolus_slots.iter().any(|b| *b == Some(true));
+    let has_manual = bolus_slots.contains(&Some(false));
+    let has_auto = bolus_slots.contains(&Some(true));
     let margin_w = axis_prefix_len.saturating_sub(1);
 
     let rule_prefix = if has_manual && has_auto && margin_w >= 16 {
@@ -670,7 +679,7 @@ fn format_tandem_cgm_line(p: &PumpState, now_dt: DateTime<Utc>) -> String {
         let total_s = p
             .cgm_session_duration_s
             .map(|d| d as i64)
-            .or_else(|| match p.cgm_sensor_type.as_deref() {
+            .or(match p.cgm_sensor_type.as_deref() {
                 Some("Libre 3+") => Some(15 * 86_400),
                 Some("Libre 2") => Some(14 * 86_400),
                 Some("Dexcom G6") => Some(10 * 86_400),
@@ -856,6 +865,20 @@ pub fn render_dashboard(
         }
     };
 
+    let sensor_type = is_pump_mode
+        .then(|| meta.pump.as_ref().and_then(|p| p.cgm_sensor_type.as_deref()))
+        .flatten();
+    let recent_epochs: Vec<i64> = ordered
+        .iter()
+        .rev()
+        .take(30)
+        .filter_map(|r| parse_utc(r.effective_utc()).map(|dt| dt.timestamp()))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let step_s = crate::domain::glucose::infer_cgm_interval_seconds(sensor_type, &recent_epochs);
+
     // 1. Hero section
     let mut hero_lines: Vec<String> = Vec::new();
     if let Some(l) = latest {
@@ -893,7 +916,7 @@ pub fn render_dashboard(
         let sample_dt = parse_utc(l.effective_utc());
         let age_s = sample_dt.map(|dt| (now_dt - dt).num_seconds().max(0));
         let age_str = age_s.map(format_mmss).unwrap_or_else(|| "unknown".into());
-        let next_str = next_reading_countdown(sample_dt, now_dt, 300);
+        let next_str = next_reading_countdown(sample_dt, now_dt, step_s);
 
         let (num_str, unit_txt, rate_txt, pred_text) = if opts.use_mmol {
             let mm_val = mmol.or_else(|| bg.map(|g| g as f64 / 18.0182));
@@ -1023,7 +1046,7 @@ pub fn render_dashboard(
     // 2. Trend Graph section
     let mut graph_lines: Vec<String> = Vec::new();
     let spark_w = inner_w.saturating_sub(24).max(10);
-    let (grid_values, anchor_dt) = build_time_grid(&ordered, spark_w, 300, Some(now_dt), 30);
+    let (grid_values, anchor_dt) = build_time_grid(&ordered, spark_w, step_s, Some(now_dt), 30);
     if !grid_values.is_empty() {
         let chart_rows = 5;
         let (chart_lines, y_lo, y_hi, slots) = sparkline_rows(
@@ -1049,11 +1072,12 @@ pub fn render_dashboard(
         };
 
         let unit_lbl = if opts.use_mmol { "mmol/L" } else { "mg/dL" };
-        let hrs = slots as f64 * 5.0 / 60.0;
+        let total_mins = (slots as i64 * step_s) / 60;
+        let hrs = total_mins as f64 / 60.0;
         let span_lbl = if hrs >= 1.0 {
             format!("(~{hrs:.1}h)")
         } else {
-            format!("(~{}m)", slots * 5)
+            format!("(~{total_mins}m)")
         };
         let left_labels = [
             format!("  TREND ({present_pts:>3} pts) {}│", fmt_tick(y_hi as f64)),
@@ -1068,8 +1092,9 @@ pub fn render_dashboard(
         for (lbl, row_str) in left_labels.iter().zip(chart_lines.iter()) {
             graph_lines.push(format!("│{lbl}{row_str}{pad_s}│"));
         }
-        let bolus_slots = map_boluses_to_slots(opts.boluses, anchor_dt, slots, 300);
-        let (x_rule, x_labels) = build_x_axis(slots, prefix_len, &bolus_slots, opts.use_color);
+        let bolus_slots = map_boluses_to_slots(opts.boluses, anchor_dt, slots, step_s);
+        let (x_rule, x_labels) =
+            build_x_axis(slots, prefix_len, &bolus_slots, step_s, opts.use_color);
         graph_lines.push(format!("│{x_rule}{pad_s}│"));
         graph_lines.push(format!("│{x_labels}{pad_s}│"));
     } else {

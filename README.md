@@ -3,22 +3,45 @@
 100% pure-Rust Linux BLE glucose & insulin-pump daemon, live terminal dashboard (`sugard`), and Polybar / i3bar status widget (`sugarbar`).
 
 - **Zero C library dependencies:** Talks directly to Linux BlueZ over `/run/dbus/system_bus_socket` via pure-Rust `zbus`, using `RustCrypto` (`p256`, `aes`, `sha2`) for P-256 EC-JPAKE and ECDSA authentication.
-- **Two read-only BLE backends:**
-  - **Tandem t:slim X2 / Mobi (`--source tandem`, default):** Strictly read-only (`AUTHORIZATION`, `CURRENT_STATUS`, `QUALIFYING_EVENTS`, `HISTORY_LOG` — never touches `CONTROL` or `CONTROL_STREAM`). Works with **Dexcom G7**, **FreeStyle Libre 3 / 3 Plus**, **Libre 2**, and **Dexcom G6** paired to the pump, and collects live CGM, IOB, basal rate, Control-IQ mode, cartridge insulin, pump battery, exact CGM sensor time remaining (`CGMStatusC`), and full pump `HistoryLog` CGM + bolus backfill.
+- **Two read-only BLE backends (usable alone or concurrently in one daemon):**
+  - **Tandem t:slim X2 / Mobi (`--source tandem`, default):** Strictly read-only (enforced via `GattLink` writable characteristic allowlist: `AUTHORIZATION`, `CURRENT_STATUS`, `QUALIFYING_EVENTS`, `HISTORY_LOG` — writes to `CONTROL` or `CONTROL_STREAM` are rejected by construction). Works with **Dexcom G7**, **FreeStyle Libre 3 / 3 Plus**, **Libre 2**, and **Dexcom G6** paired to the pump, and collects live CGM, IOB, basal rate, Control-IQ mode, cartridge insulin, pump battery, exact CGM sensor time remaining (`CGMStatusC`), and full pump `HistoryLog` CGM + bolus backfill.
   - **Dexcom G7 direct (`--source g7`):** Smartphone slot (`0x02`) read-only GATT (`0x4E` live glucose, `0x59` gap-healing backfill, `0x4A`/`0x52` firmware/session info, `0x22` battery, `0x32` calibration bounds) so an insulin pump on the Medical Device slot is never disrupted.
-- **Persistent, rolled JSONL logs in `~/.sugar/`** (override with `SUGAR_DATA_DIR` or explicit flags):
-  - `state.json` (`0600`) — cached auth secrets, active source (`"tandem"` / `"g7"`), live telemetry, and backfill cursors (automatically migrates legacy `g7_state.json`).
+  - **Concurrent multi-source (`--source tandem,g7` or `--source all`):** Shared `AdapterCoordinator` coordinates a single `BluezPairingAgent`, refcounted LE discovery, and serialized `Pair()` across both drivers, with cross-source ±30 s deduplication into one chronological log.
+- **Persistent, split-by-volatility state & rolled JSONL logs in `~/.sugar/`** (override with `SUGAR_DATA_DIR` or explicit flags):
+  - `credentials.json` (`0600`) — pairing codes, Tandem `derived_secret`, and G7 `saved_key` (never rewritten on hot telemetry updates).
+  - `devices.json` — `active_sources`, sensor metadata, Tandem history cursors, and pending gap ranges.
+  - `live.json` — volatile pump telemetry and per-source link statuses (read first by `sugarbar`).
+  - `state.json` (`0600`) — backward-compatible merged view (automatically migrates legacy `state.json` / `g7_state.json`); all cross-process writes are guarded by advisory `flock`.
+  - `daemon.lock` — exclusive `flock` held for the daemon lifetime (crash-safe liveness detection).
+  - `control/` — atomic JSON command queue fallback for `pair` / `--cancel` when the Unix socket isn't used.
   - `certs.json` (`0600`) — Dexcom KEKS certificate bundle (only required for `--source g7`).
-  - `logs/glucose.jsonl` & `logs/boluses.jsonl` — chronologically sorted logs with cross-source deduplication, size-based log rolling (default `10 MiB`, `100` backups — ~1 GiB total), automatic chronological repacking after deep pump backfill, and `.1` continuity bridging.
+  - `logs/glucose.jsonl` & `logs/boluses.jsonl` — chronologically sorted logs with O(1) hash-indexed cross-source deduplication, size-based log rolling (default `10 MiB`, `100` backups — ~1 GiB total), RAII rollover holds during deep pump backfill, and `.1` continuity bridging.
+- **Local Unix-socket JSON-lines IPC** (`$XDG_RUNTIME_DIR/sugard.sock`, fallback `<data-dir>/sugard.sock`): supports `status`, `pair_g7`, `cancel_pair`, `refresh_info`, and streaming `subscribe` events.
 
 ![sugard dashboard](docs/dashboard.png)
+
+---
+
+## Workspace Architecture
+
+`sugard` is organized as a Cargo workspace with compiler-enforced boundaries between pure core logic and I/O adapters (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
+
+- **`crates/sugar-domain`** — Pure types, units, clinical ranges, `PumpTelemetryPatch`, O(1) dedup indices (`ReadingIndex`, `BolusIndex`), and gap algorithms (`find_backfill_gap`, Tandem sequence ranges). Zero `tokio`, `zbus`, crypto, or BLE dependencies.
+- **`crates/sugar-protocol`** — Pure sans-IO codecs depending only on `sugar-domain`: shared P-256/HMAC crypto, Dexcom G7 packet parsers & KEKS auth, and read-only Tandem framing, EC-JPAKE, and message decoders.
+- **`src/` (root `sugard` crate):**
+  - `transport/` — `Link` trait, `FakeLink`, `GattLink` (writable characteristic allowlist), and `AdapterCoordinator` (shared `BluezPairingAgent`, refcounted LE discovery hub, serialized `Pair()` gate).
+  - `devices/` — `Source` trait, `TandemDriver` + pure `HistoryScheduler`, `G7Driver` + pure `WakeScheduler` & `PairingController`.
+  - `store/` — `SugarPaths`, `FileLock` (`flock`), split `StateStore` (with compatible `state.json` view), and indexed `GlucoseLogStore` / `BolusLogStore` with RAII `RolloverHold`.
+  - `app/` — `Runtime` (single-writer event loop supervising 1..N sources), `control/` file queue, Unix-socket `ipc` server/client, and extensible `sinks/` (`LinePrinterSink`, `LiveDashboardSink`, `IpcBroadcastSink`, `AlertEngineSink`, `NightscoutSink`, `CompositeSink`).
+  - `ui/` — terminal `dashboard` and `bar` widget formatters.
 
 ---
 
 ## Build, Install & Test
 
 ```bash
-cargo test
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release
 
 # Install binaries into ~/.local/bin (used by the systemd unit files & Polybar examples)
@@ -47,21 +70,21 @@ The dashboard adapts automatically to terminal size and active device:
   - **Tandem mode:** Pump serial/API, IOB + remaining time, cartridge units, battery, active vs. profile basal, Control-IQ state, last bolus, and CGM sensor type + time remaining / grace period.
   - **Direct G7 mode:** Firmware, serial, sensor lifetime/grace, battery voltages/temp/runtime, calibration bounds, and hardware info.
 
-### Tandem t:slim X2 / Mobi Setup (default source)
+### Tandem t:slim X2 / Mobi Setup
 
 1. On the pump, open **Options → Device Settings → Bluetooth Settings → Pair Device** to display the 6-digit code.
 2. Pair once (caches the EC-JPAKE `derived_secret` in `~/.sugar/state.json` for fast `<1s` reconnects):
    ```bash
    ./target/release/sugard pair <6_DIGIT_CODE>
    ```
-3. Run the headless collector daemon (or use `sugard.service` below):
+3. Run the headless collector daemon (or use `sugard-tandem.service` below):
    ```bash
-   ./target/release/sugard --daemon
+   ./target/release/sugard --source tandem --daemon
    ```
    - Subscribes to live `QUALIFYING_EVENTS` for immediate glucose, IOB, basal, and bolus updates, with a 60s safety refresh and 5-minute forward `HistoryLog` catch-up.
    - Quietly backfills the pump's entire stored `HistoryLog` (both CGM readings and completed boluses) in resumable 128-entry chunks in the background without delaying live updates, then repacks logs cleanly into `<= 10 MiB` chronological files.
 
-### Direct Dexcom G7 Setup & Live Sensor Swap (`--source g7`)
+### Direct Dexcom G7 Setup & Live Sensor Swap
 
 > **Certificates (`certs.json`):** Only needed for direct G7 mode. Decode a Dexcom KEKS Auto-Config QR image (requires `zbarimg` + Python `cryptography`) or a raw `xdp2:...` payload directly into `~/.sugar/certs.json` (`chmod 600`):
 > ```bash
@@ -80,13 +103,31 @@ The dashboard adapts automatically to terminal size and active device:
 ./target/release/sugard pair --cancel
 ```
 
-When `sugard.service` is running in G7 mode, `sugard pair` writes a pair request to `~/.sugar/state.json`, wakes the daemon via `SIGHUP`, excludes the previous sensor's MAC during discovery, automatically removes the old sensor from BlueZ once bonded, and resumes normal 5-minute logging.
+When `sugard.service` is running, `sugard pair` checks `daemon.lock` and submits the request over the Unix-socket IPC (`$XDG_RUNTIME_DIR/sugard.sock`), falling back to an atomic command file in `~/.sugar/control/` + `SIGHUP`. It excludes the previous sensor's MAC during discovery, removes the old sensor from BlueZ once bonded, and resumes normal 5-minute logging.
+
+### Concurrent Tandem + Direct G7 Mode & Local IPC
+
+Run both backends in a single daemon process (sharing one BlueZ adapter coordinator and deduplicating overlapping live readings):
+
+```bash
+./target/release/sugard --source tandem,g7 --daemon
+# or equivalently:
+./target/release/sugard --source all --daemon
+```
+
+Query live status or stream events as JSON lines from the daemon's Unix socket (e.g., with `socat`):
+
+```bash
+echo '{"cmd":"status"}' | socat - UNIX-CONNECT:"${XDG_RUNTIME_DIR:-$HOME/.sugar}/sugard.sock"
+echo '{"cmd":"subscribe"}' | socat - UNIX-CONNECT:"${XDG_RUNTIME_DIR:-$HOME/.sugar}/sugard.sock"
+```
 
 ### Key `sugard` Flags
 
 | Flag | Default | Description |
 |---|---|---|
-| `--source <tandem\|g7>` | `tandem` | BLE backend for active collector modes (`--daemon`, `--once`) |
+| `--source <SPEC>` | `all` | BLE backend(s): `tandem`, `g7`, `tandem,g7`, or `all` |
+| `--adapter <PATH>` | `/org/bluez/hci0` | BlueZ adapter D-Bus object path (env: `SUGAR_ADAPTER`) |
 | `--daemon` | off | Run headless BLE collector continuously logging to JSONL |
 | `--once` | off | Connect over BLE, fetch one snapshot/reading, and exit |
 | `--watch` | default | Read-only live dashboard watching JSONL + state files |
@@ -107,7 +148,7 @@ When `sugard.service` is running in G7 mode, `sugard pair` writes a pair request
 
 ## `sugarbar` Usage
 
-`sugarbar` reads the tail of `~/.sugar/logs/glucose.jsonl` (bridging `.1` across rollovers) and pump IOB from `~/.sugar/state.json` in ~1 ms.
+`sugarbar` reads the tail of `~/.sugar/logs/glucose.jsonl` (bridging `.1` across rollovers) and pump IOB from `~/.sugar/live.json` (falling back to `~/.sugar/state.json`) in ~1 ms.
 
 ### Display Modes (`--show`)
 
@@ -133,7 +174,7 @@ In `--show all` mode, IOB is automatically omitted when connected to a direct De
 | Flag | Default | Description |
 |---|---|---|
 | `--show <all\|cgm\|iob>` | `all` | Fields to display (CGM + IOB, CGM only, or IOB only) |
-| `--format <FMT>` | `i3blocks` | `polybar`, `plain`, `i3blocks`, `i3status-rust`, `i3bar-json` |
+| `--format <FMT>` | `plain` | `polybar`, `plain`, `i3blocks`, `i3status-rust`, `i3bar-json` |
 | `--mgdl` / `--mmol` | `--mgdl` | Glucose units |
 | `--stale-minutes <MIN>` | `5.5` | CGM staleness threshold (`0` disables both CGM & IOB staleness) |
 | `--iob-stale-minutes <MIN>` | `2.5` | Pump IOB staleness threshold (`0` disables IOB staleness) |
@@ -174,27 +215,35 @@ interval = 10
 
 ## systemd User Services
 
-Two generic user service units are provided (using `%h/.local/bin/sugard` — no hardcoded home paths):
+Two generic user service units are provided (using `%h/.local/bin/sugard`):
 
-- **`systemd/sugard.service`** — Tandem t:slim X2 / Mobi pump daemon (default)
-- **`systemd/sugard-g7.service`** — Direct Dexcom G7 sensor daemon (`--source g7`)
+- **`systemd/sugard.service`** — Tandem t:slim X2 / Mobi pump and Direct Dexcom G7 sensor daemon (default)
+- **`systemd/sugard-tandem.service`** — Tandem t:slim X2 / Mobi pump daemon (`--source tandem`)
+- **`systemd/sugard-dexcom.service`** — Direct Dexcom G7 sensor daemon (`--source g7`)
 
 Enable **one** of them (after installing `sugard` to `~/.local/bin/sugard`):
 
 ```bash
 mkdir -p ~/.config/systemd/user
 
-# Tandem pump (default):
+# Both Tandem pump and Dexcom sensor (default):
 cp systemd/sugard.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now sugard.service
 journalctl --user -u sugard.service -f
 
-# Or direct Dexcom G7:
-cp systemd/sugard-g7.service ~/.config/systemd/user/
+# Or only Tandem pump:
+cp systemd/sugard-tandem.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now sugard-g7.service
-journalctl --user -u sugard-g7.service -f
+systemctl --user enable --now sugard-tandem.service
+journalctl --user -u sugard-tandem.service -f
+```
+
+# Or only Dexcom G7:
+cp systemd/sugard-dexcom.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now sugard-dexcom.service
+journalctl --user -u sugard-dexcom.service -f
 ```
 
 ## Linux BlueZ Reliability Tip (Direct Dexcom G7)

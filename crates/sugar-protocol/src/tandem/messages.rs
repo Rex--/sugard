@@ -9,7 +9,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::protocol::{fmt_utc, trend_arrow, G7GlucoseReading};
+use sugar_domain::{fmt_utc, trend_arrow, G7GlucoseReading};
 
 // CurrentStatus request/response opcodes (all unsigned, strictly read-only)
 pub const OP_API_VERSION_REQ: u8 = 32;
@@ -676,10 +676,10 @@ impl TandemBolusHistoryEntry {
         &self,
         pump_current_time_s: u32,
         now: DateTime<Utc>,
-    ) -> crate::storage::BolusEvent {
+    ) -> sugar_domain::BolusEvent {
         let age_s = pump_current_time_s.saturating_sub(self.pump_time_s) as i64;
         let dt = now - Duration::seconds(age_s);
-        crate::storage::BolusEvent {
+        sugar_domain::BolusEvent {
             timestamp_utc: fmt_utc(dt),
             bolus_id: self.bolus_id,
             units: self.delivered_units(),

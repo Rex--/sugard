@@ -774,7 +774,7 @@ fn test_jsonl_log_rolling_and_continuity() {
     let bridged = load_jsonl_readings(Some(&jp), true, MAX_MEMORY_READINGS);
     assert_eq!(bridged.len(), 2);
 
-    let _m = merge_and_write_jsonl(Some(&jp), &m, &[r3.clone()], 200, 2).unwrap();
+    let _m = merge_and_write_jsonl(Some(&jp), &m, std::slice::from_ref(&r3), 200, 2).unwrap();
     assert!(tmp.path().join("glucose.jsonl.1").exists());
     assert!(tmp.path().join("glucose.jsonl.2").exists());
     assert!(!tmp.path().join("glucose.jsonl.3").exists());
@@ -1062,7 +1062,7 @@ fn test_warmup_and_expired_bar_and_dashboard_rendering() {
     // 3. Dashboard hero shows WARMUP, EXPIRED, and active PAIRING while preserving exact 84x16 box geometry
     let meta = DashboardMeta::default();
     let d_warm = render_dashboard(
-        &[warmup_rec.clone()],
+        std::slice::from_ref(&warmup_rec),
         &meta,
         &DashboardOptions {
             status_line: None,

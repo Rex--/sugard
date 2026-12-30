@@ -7,10 +7,11 @@ use clap::{Parser, ValueEnum};
 use serde_json::json;
 
 use sugard::bar::{
-    format_polybar, format_widget_for_mode, make_i3bar_block, read_latest_reading,
-    run_i3status_wrapper, ShowMode, DEFAULT_IOB_STALE_MINUTES, DEFAULT_STALE_MINUTES,
+    default_stale_minutes_for_sensor, format_polybar, format_widget_for_mode, make_i3bar_block,
+    read_latest_reading, run_i3status_wrapper, ShowMode, DEFAULT_IOB_STALE_MINUTES,
 };
-use sugard::storage::{default_data_dir, load_state, state_path_in_dir};
+use sugard::storage::{default_data_dir, state_path_in_dir};
+use sugard::store::load_bar_state;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum OutputFormat {
@@ -67,7 +68,7 @@ struct Cli {
     show: ShowArg,
 
     /// Output format (default: i3blocks)
-    #[arg(long, value_enum, default_value_t = OutputFormat::I3blocks)]
+    #[arg(long, value_enum, default_value_t = OutputFormat::Plain)]
     format: OutputFormat,
 
     /// Run i3status (with output_format = i3bar) and prepend the glucose block to its JSON stream
@@ -78,9 +79,9 @@ struct Cli {
     #[arg(long)]
     i3status_config: Option<String>,
 
-    /// Dim CGM reading as stale after this many minutes (default: 5.5 = 1 missed reading + 30s grace, 0 to disable)
-    #[arg(long, default_value_t = DEFAULT_STALE_MINUTES)]
-    stale_minutes: f64,
+    /// Dim CGM reading as stale after this many minutes (auto: 1.5 for Libre 3+, 5.5 for G7; 0 to disable)
+    #[arg(long)]
+    stale_minutes: Option<f64>,
 
     /// Dim pump IOB as stale after this many minutes (default: 2.5 = 2 missed 60s polls + 30s grace, 0 to disable)
     #[arg(long, default_value_t = DEFAULT_IOB_STALE_MINUTES)]
@@ -104,7 +105,19 @@ fn main() -> ExitCode {
     let show: ShowMode = cli.show.into();
     let use_mmol = cli.mmol;
 
-    let iob_stale = if cli.stale_minutes == 0.0 {
+    let state = if show != ShowMode::Cgm || cli.stale_minutes.is_none() {
+        Some(load_bar_state(&state_path))
+    } else {
+        None
+    };
+    let sensor_type = state
+        .as_ref()
+        .and_then(|s| s.pump.as_ref())
+        .and_then(|p| p.cgm_sensor_type.as_deref());
+    let stale_minutes = cli
+        .stale_minutes
+        .unwrap_or_else(|| default_stale_minutes_for_sensor(sensor_type));
+    let iob_stale = if stale_minutes == 0.0 {
         0.0
     } else {
         cli.iob_stale_minutes
@@ -116,7 +129,7 @@ fn main() -> ExitCode {
             &state_path,
             show,
             cli.i3status_config.as_deref(),
-            cli.stale_minutes,
+            stale_minutes,
             iob_stale,
             use_mmol,
         ) {
@@ -133,17 +146,12 @@ fn main() -> ExitCode {
     } else {
         None
     };
-    let state = if show != ShowMode::Cgm {
-        Some(load_state(&state_path))
-    } else {
-        None
-    };
     let widget = format_widget_for_mode(
         rec.as_ref(),
         state.as_ref(),
         show,
         None,
-        cli.stale_minutes,
+        stale_minutes,
         iob_stale,
         use_mmol,
     );

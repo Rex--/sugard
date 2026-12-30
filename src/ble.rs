@@ -28,9 +28,8 @@ use crate::protocol::{
     G7ExtendedVersionInfo, G7GlucoseReading, G7VersionInfo, BACKFILL_OPCODE, BATTERY_OPCODE,
     CAL_BOUNDS_OPCODE, GLUCOSE_OPCODE, VERSION_EXT_OPCODE, VERSION_OPCODE,
 };
-use crate::storage::{
-    find_backfill_gap, load_state, logged_timestamps_for_sensor, update_state,
-};
+use crate::storage::{find_backfill_gap, logged_timestamps_for_sensor};
+use crate::store::StateStore;
 
 pub const AGENT_PATH: &str = "/org/sugard/agent";
 pub const DEFAULT_ADAPTER_PATH: &str = "/org/bluez/hci0";
@@ -321,7 +320,7 @@ pub async fn remove_bluez_device(
     Ok(true)
 }
 
-fn is_dexcom_adv(dev_name: &str, uuids: &[String]) -> bool {
+pub(crate) fn is_dexcom_adv(dev_name: &str, uuids: &[String]) -> bool {
     if DEXCOM_PREFIXES.iter().any(|p| dev_name.starts_with(p)) {
         return true;
     }
@@ -757,7 +756,8 @@ pub async fn read_once_from_device(
     opts: &ReadSessionOptions<'_>,
 ) -> Result<SessionResult, BleError> {
     let dev_addr = device.address.to_uppercase();
-    let state = load_state(opts.state_path);
+    let store = StateStore::from_state_path(opts.state_path);
+    let state = store.load_merged();
     let sensor_entry = state.sensors.get(&dev_addr).cloned().unwrap_or_default();
 
     let saved_key: Option<[u8; 16]> = if opts.force_fresh {
@@ -904,15 +904,23 @@ pub async fn read_once_from_device(
                               ext: Option<&G7ExtendedVersionInfo>,
                               bat: Option<&G7BatteryStatus>,
                               cal: Option<&G7CalibrationBounds>| {
-            if let Err(err) = update_state(opts.state_path, |st| {
-                let entry = st.sensors.entry(dev_addr.clone()).or_default();
+            if let Err(err) = store.update_credentials(|c| {
+                let cred = c.sensors.entry(dev_addr.clone()).or_default();
+                cred.code = Some(opts.code.to_string());
+                if let Some(k) = session_key {
+                    cred.saved_key = Some(hex::encode(k));
+                }
+            }) {
+                warn!("Failed to save sensor credentials: {}", err);
+            }
+            if let Err(err) = store.update_devices(|d| {
+                d.active_sources
+                    .insert(crate::domain::source::SourceKind::G7);
+                let entry = d.sensors.entry(dev_addr.clone()).or_default();
                 if let Some(ref nm) = device.name {
                     entry.name = Some(nm.clone());
                 }
                 entry.code = Some(opts.code.to_string());
-                if let Some(k) = session_key {
-                    entry.saved_key = Some(hex::encode(k));
-                }
                 if let Some(v) = ver {
                     entry.version = Some(v.clone());
                 }
@@ -927,15 +935,15 @@ pub async fn read_once_from_device(
                 }
                 entry.updated_utc = Some(fmt_utc(Utc::now()));
             }) {
-                warn!("Failed to save state file: {}", err);
+                warn!("Failed to save sensor metadata: {}", err);
             }
         };
 
         let clear_persisted_key = || {
             let mut cleared = false;
-            let _ = update_state(opts.state_path, |st| {
-                if let Some(entry) = st.sensors.get_mut(&dev_addr) {
-                    if entry.saved_key.take().is_some() {
+            let _ = store.update_credentials(|c| {
+                if let Some(cred) = c.sensors.get_mut(&dev_addr) {
+                    if cred.saved_key.take().is_some() {
                         cleared = true;
                     }
                 }

@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/sugar-domain", "crates/sugar-protocol"]
+resolver = "2"
+
 [package]
 name = "sugard"
 version = "0.1.0"
@@ -34,8 +38,10 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+sugar-domain = { path = "crates/sugar-domain" }
+sugar-protocol = { path = "crates/sugar-protocol" }
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }

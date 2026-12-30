@@ -16,21 +16,29 @@ use crate::protocol::{
     is_terminal_sensor_state, is_warmup_state, parse_utc, warmup_remaining_seconds,
     G7GlucoseReading,
 };
-use crate::storage::{load_state, rotated_log_path, G7State, PumpState};
+use crate::storage::{rotated_log_path, G7State, PumpState};
+use crate::store::load_bar_state;
 
-// Catppuccin-friendly high-contrast hex colors
-pub const COLOR_LOW: &str = "#f38ba8"; // < 70 mg/dL (red)
-pub const COLOR_OK: &str = "#a6e3a1"; // 70 - 180 mg/dL (green)
-pub const COLOR_HIGH: &str = "#f9e2af"; // 181 - 250 mg/dL (yellow)
-pub const COLOR_VHIGH: &str = "#cba6f7"; // > 250 mg/dL (magenta)
-pub const COLOR_INFO: &str = "#89b4fa"; // warmup / informational (blue)
-pub const COLOR_IOB: &str = "#89dceb"; // insulin on board (sky/cyan)
-pub const COLOR_STALE: &str = "#7f849c"; // > stale_minutes old or missing (muted gray)
+// Catppuccin-friendly high-contrast hex colors (re-exported from canonical domain definitions)
+pub use crate::domain::glucose::{
+    COLOR_HIGH, COLOR_INFO, COLOR_IOB, COLOR_LOW, COLOR_OK, COLOR_STALE, COLOR_VHIGH,
+};
 
-/// Default CGM staleness threshold: 5.5 minutes (one 5-minute G7 cycle + 30s wake-up grace).
+/// Default CGM staleness threshold for 5-minute sensors (Dexcom G6/G7, Libre 2): 5.5 minutes.
 pub const DEFAULT_STALE_MINUTES: f64 = 5.5;
+/// Default CGM staleness threshold for 1-minute sensors (FreeStyle Libre 3 / 3+): 1.5 minutes.
+pub const DEFAULT_LIBRE3_STALE_MINUTES: f64 = 1.5;
 /// Default IOB staleness threshold: 2.5 minutes (two missed 60s pump polls + 30s grace).
 pub const DEFAULT_IOB_STALE_MINUTES: f64 = 2.5;
+
+/// Default CGM staleness threshold (minutes) for a sensor type (1.5m for Libre 3+, 5.5m otherwise).
+pub fn default_stale_minutes_for_sensor(sensor_type: Option<&str>) -> f64 {
+    if crate::domain::glucose::cgm_interval_seconds(sensor_type) <= 60 {
+        DEFAULT_LIBRE3_STALE_MINUTES
+    } else {
+        DEFAULT_STALE_MINUTES
+    }
+}
 
 /// Which telemetry fields `sugarbar` should render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -450,16 +458,17 @@ pub fn run_i3status_wrapper(
                 None
             };
             let st = if show != ShowMode::Cgm {
-                Some(load_state(state_path))
+                Some(load_bar_state(state_path))
             } else {
                 None
             };
+            let stale_min = stale_minutes;
             let widget = format_widget_for_mode(
                 rec.as_ref(),
                 st.as_ref(),
                 show,
                 None,
-                stale_minutes,
+                stale_min,
                 iob_stale_minutes,
                 use_mmol,
             );

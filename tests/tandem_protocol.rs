@@ -9,16 +9,16 @@ use sugard::dashboard::{render_dashboard, DashboardMeta, DashboardOptions};
 use sugard::storage::{
     load_boluses, merge_and_write_boluses, BolusEvent, PumpState, SensorState,
 };
-use sugard::tandem::framing::{
+use sugard::protocol::tandem::framing::{
     calculate_crc16, packetize_unsigned, PacketAssembler, DEFAULT_MAX_CHUNK_SIZE,
 };
-use sugard::tandem::jpake::{
+use sugard::protocol::tandem::jpake::{
     hmac_sha256, tandem_hkdf, JpakeStep, TandemJpakeAuth, OPCODE_JPAKE_1A_REQ,
     OPCODE_JPAKE_1A_RES, OPCODE_JPAKE_1B_REQ, OPCODE_JPAKE_1B_RES, OPCODE_JPAKE_2_REQ,
     OPCODE_JPAKE_2_RES, OPCODE_JPAKE_3_REQ, OPCODE_JPAKE_3_RES, OPCODE_JPAKE_4_REQ,
     OPCODE_JPAKE_4_RES,
 };
-use sugard::tandem::messages::{
+use sugard::protocol::tandem::messages::{
     parse_bolus_history_log_record, parse_cgm_history_log_record, parse_history_log_stream_raw,
     parse_qualifying_events, CgmStatusC, CurrentEgvGuiData, EgvStatus, HomeScreenMirror,
     HL_TYPE_CGM_FSL3, HL_TYPE_CGM_G7, OP_CURRENT_EGV_RES, QE_BATTERY, QE_CGM_CHANGE,
@@ -252,7 +252,7 @@ fn test_tandem_ecjpake_full_round1_round2_with_real_server_zkps() {
 
 #[test]
 fn test_tandem_ecjpake_byte_for_byte_exact_crypto_match_with_pumpx2() {
-    use sugard::tandem::jpake::TandemEcJpake;
+    use sugard::protocol::tandem::jpake::TandemEcJpake;
 
     // Exact RNG stream from SimulatedJpakeAuthBuilderIntegrationTest (for BouncyCastle createRandomInRange)
     let mut rng = MockRng::from_hex(concat!(
@@ -439,7 +439,7 @@ fn test_cross_source_g7_vs_tandem_pump_deduplication() {
         sensor_address: Some("AA:BB:CC:DD:EE:FF".into()),
         ..serde_json::from_str("{}").unwrap()
     };
-    assert!(is_duplicate_reading(&pump_same, &[g7_direct.clone()]));
+    assert!(is_duplicate_reading(&pump_same, std::slice::from_ref(&g7_direct)));
 
     // Distinct 1-minute Libre 3+ reading 60s later (even with identical BG value) must NOT be dropped!
     let next_minute = G7GlucoseReading {
@@ -709,7 +709,7 @@ fn test_historical_backfill_preserves_chronological_tail_for_sugarbar_and_boluse
     let m1 = merge_and_write_jsonl(
         Some(&jp),
         &[],
-        &[live.clone()],
+        std::slice::from_ref(&live),
         DEFAULT_LOG_MAX_BYTES,
         DEFAULT_LOG_BACKUPS,
     )

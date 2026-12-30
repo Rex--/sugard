@@ -1,6 +1,6 @@
 //! Persistent state (`state.json`), JSONL deduplication, size-based log rolling, and backfill gap finder.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -11,15 +11,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
 
-use crate::protocol::{
-    parse_utc, G7BatteryStatus, G7CalibrationBounds, G7ExtendedVersionInfo, G7GlucoseReading,
-    G7VersionInfo,
+pub use crate::domain::dedup::{
+    is_duplicate_bolus, is_duplicate_reading, logged_timestamps_for_sensor, sort_readings,
 };
+pub use crate::domain::gaps::{
+    add_history_gap, compute_unfetched_gaps, find_backfill_gap, resolve_history_gap,
+};
+pub use crate::domain::pump::{BolusEvent, PumpState};
+pub use crate::domain::sensor::SensorState;
+use crate::protocol::parse_utc;
+use crate::protocol::G7GlucoseReading;
 
 pub const HEALTH_REFRESH_SECONDS: i64 = 1800; // 30 min
 pub const DEFAULT_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB (~96 days of 5m CGM / ~19 days of 1m CGM per file)
 pub const DEFAULT_LOG_BACKUPS: usize = 100; // ~1 GiB total (~26 years of 5m CGM / ~5+ years of 1m CGM)
-pub const MAX_MEMORY_READINGS: usize = 2000; // ~7 days in RAM
+pub const MAX_MEMORY_READINGS: usize = 10_080; // ~7 days of 1m Libre 3+ / ~35 days of 5m G7 in RAM
 pub const MAX_MEMORY_BOLUSES: usize = 5000; // ~1+ year of boluses in RAM
 /// Maximum on-sensor history buffer supported by Dexcom G7 via `0x59` backfill (24 hours).
 pub const G7_MAX_BACKFILL_MINUTES: u32 = 1440;
@@ -101,29 +107,6 @@ impl std::str::FromStr for BackfillMode {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct SensorState {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub saved_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_utc: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<G7VersionInfo>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version_ext: Option<G7ExtendedVersionInfo>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub battery: Option<G7BatteryStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub calibration: Option<G7CalibrationBounds>,
-    /// Preserve any extra fields written by future or Python versions.
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PairRequest {
     pub code: String,
@@ -149,156 +132,6 @@ impl PairRequest {
             "pending" | "scanning" | "connecting"
         )
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct BolusEvent {
-    pub timestamp_utc: String,
-    #[serde(default)]
-    pub bolus_id: u16,
-    pub units: f64,
-    #[serde(default)]
-    pub is_auto_bolus: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PumpState {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub address: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pairing_code: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub derived_secret: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub serial_num: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pump_rev: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub battery_pct: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub charging: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub iob_units: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub iob_time_remaining_s: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub iob_updated_utc: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remaining_insulin_units: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub current_basal_rate: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile_basal_rate: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_bolus_units: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_bolus_utc: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub control_iq_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ap_control_state: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cgm_session_state: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cgm_sensor_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cgm_session_duration_s: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cgm_session_remaining_s: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cgm_grace_period: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cgm_status_updated_utc: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sensor_started_utc: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_history_seq: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub earliest_history_seq: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub earliest_history_utc: Option<String>,
-    /// Un-fetched inclusive `[lo, hi]` sequence ranges left behind when a forward
-    /// `HistoryLog` sync stopped early (e.g., mid-stream BLE disconnect).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending_history_gaps: Vec<(u32, u32)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_utc: Option<String>,
-}
-
-/// Insert an inclusive sequence range `[lo, hi]` into `gaps`, sorting and coalescing
-/// any overlapping or adjacent ranges.
-pub fn add_history_gap(gaps: &mut Vec<(u32, u32)>, lo: u32, hi: u32) {
-    if lo > hi {
-        return;
-    }
-    gaps.push((lo, hi));
-    gaps.sort_unstable();
-    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(gaps.len());
-    for (s, e) in gaps.drain(..) {
-        if let Some(last) = merged.last_mut() {
-            if s <= last.1.saturating_add(1) {
-                last.1 = last.1.max(e);
-                continue;
-            }
-        }
-        merged.push((s, e));
-    }
-    *gaps = merged;
-}
-
-/// Remove an inclusive fetched range `[done_lo, done_hi]` from `gaps`, splitting ranges if needed.
-pub fn resolve_history_gap(gaps: &mut Vec<(u32, u32)>, done_lo: u32, done_hi: u32) {
-    if done_lo > done_hi || gaps.is_empty() {
-        return;
-    }
-    let mut out = Vec::with_capacity(gaps.len());
-    for (s, e) in gaps.drain(..) {
-        if done_hi < s || done_lo > e {
-            out.push((s, e));
-        } else {
-            if s < done_lo {
-                out.push((s, done_lo - 1));
-            }
-            if done_hi < e {
-                out.push((done_hi + 1, e));
-            }
-        }
-    }
-    *gaps = out;
-}
-
-/// Compute un-fetched inclusive sub-ranges within `req_lo..=req_hi` after receiving `got_lo..=got_hi`.
-pub fn compute_unfetched_gaps(
-    req_lo: u32,
-    req_hi: u32,
-    got_lo: Option<u32>,
-    got_hi: Option<u32>,
-) -> Vec<(u32, u32)> {
-    if req_lo > req_hi {
-        return Vec::new();
-    }
-    let (Some(glo), Some(ghi)) = (got_lo, got_hi) else {
-        return vec![(req_lo, req_hi)];
-    };
-    let clamped_lo = glo.max(req_lo);
-    let clamped_hi = ghi.min(req_hi);
-    if clamped_lo > clamped_hi {
-        return vec![(req_lo, req_hi)];
-    }
-    let mut missing = Vec::new();
-    if clamped_lo > req_lo {
-        missing.push((req_lo, clamped_lo - 1));
-    }
-    if clamped_hi < req_hi {
-        missing.push((clamped_hi + 1, req_hi));
-    }
-    missing
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -450,27 +283,6 @@ pub fn load_boluses(path: &Path, max_records: usize) -> Vec<BolusEvent> {
         combined = combined.split_off(combined.len() - max_records);
     }
     combined
-}
-
-pub fn is_duplicate_bolus(b: &BolusEvent, existing: &[BolusEvent]) -> bool {
-    let b_dt = parse_utc(&b.timestamp_utc);
-    for ex in existing {
-        if b.bolus_id > 0 && ex.bolus_id == b.bolus_id {
-            if let (Some(d1), Some(d2)) = (b_dt, parse_utc(&ex.timestamp_utc)) {
-                if (d1 - d2).num_seconds().abs() <= 3600 {
-                    return true;
-                }
-            } else {
-                return true;
-            }
-        }
-        if let (Some(d1), Some(d2)) = (b_dt, parse_utc(&ex.timestamp_utc)) {
-            if (d1 - d2).num_seconds().abs() <= 30 && (b.units - ex.units).abs() < 0.01 {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 pub fn merge_and_write_boluses(
@@ -761,15 +573,17 @@ pub fn save_state(path: &Path, state: &G7State) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Reload the latest `g7_state.json`, apply `mutate`, and atomically write it back.
+/// Reload the latest `state.json`, apply `mutate`, and atomically write it back under an advisory `flock`.
 pub fn update_state<F>(path: &Path, mutate: F) -> std::io::Result<G7State>
 where
     F: FnOnce(&mut G7State),
 {
-    let mut state = load_state(path);
-    mutate(&mut state);
-    save_state(path, &state)?;
-    Ok(state)
+    crate::store::lock::with_path_lock(path, || {
+        let mut state = load_state(path);
+        mutate(&mut state);
+        save_state(path, &state)?;
+        Ok(state)
+    })
 }
 
 /// Resolve `(code, name, address)` from `g7_state.json` when user supplies only `--code` or no target.
@@ -950,105 +764,6 @@ pub fn rotate_jsonl_if_needed(
     Ok(true)
 }
 
-pub fn is_duplicate_reading(rec: &G7GlucoseReading, existing: &[G7GlucoseReading]) -> bool {
-    let seq = rec.sequence;
-    let rts = rec.effective_reading_ts();
-    let raw = rec.raw_hex.as_str();
-    let rec_addr = rec.sensor_address.as_deref();
-    let rec_dt = parse_utc(rec.effective_utc());
-
-    for ex in existing {
-        // Cross-source / cross-sensor wall-clock dedup (e.g. migrating from direct G7 BLE to
-        // Tandem pump BLE for the same live sensor): if two records fall within ±30s of the same
-        // wall-clock UTC timestamp and report the same glucose (or same non-glucose state), treat
-        // them as the same reading. (30s is well under Libre 3+'s 60s cadence.)
-        if let (Some(d1), Some(d2)) = (rec_dt, parse_utc(ex.effective_utc())) {
-            if (d1 - d2).num_seconds().abs() <= 30 {
-                if rec.glucose_mgdl.is_some() && rec.glucose_mgdl == ex.glucose_mgdl {
-                    return true;
-                }
-                if rec.glucose_mgdl.is_none()
-                    && ex.glucose_mgdl.is_none()
-                    && rec.state_code == ex.state_code
-                {
-                    return true;
-                }
-            }
-        }
-
-        // Different physical sensors can never collide on sensor-relative sequence or uptime clock
-        // (each G7 resets seq & clock to 0; Tandem pump uses Jan-1-2008 epoch).
-        match (rec_addr, ex.sensor_address.as_deref()) {
-            (Some(a1), Some(a2)) => {
-                if !a1.eq_ignore_ascii_case(a2) {
-                    continue;
-                }
-            }
-            _ => {
-                // Legacy untagged rows: if wall-clock timestamps are >10 min apart, they are not duplicates.
-                if let (Some(d1), Some(d2)) = (rec_dt, parse_utc(ex.effective_utc())) {
-                    if (d1 - d2).num_seconds().abs() > 600 {
-                        continue;
-                    }
-                }
-            }
-        }
-
-        if let (Some(s1), Some(s2)) = (seq, ex.sequence) {
-            if s1 == s2 {
-                return true;
-            }
-        }
-        if let (Some(t1), Some(t2)) = (rts, ex.effective_reading_ts()) {
-            if t1.abs_diff(t2) <= 30 {
-                return true;
-            }
-        }
-        if !raw.is_empty() && raw == ex.raw_hex {
-            return true;
-        }
-    }
-    false
-}
-
-/// Filter logged sensor-relative timestamps (`reading_ts_s`) belonging to `sensor_addr`.
-///
-/// Legacy JSONL rows lacking `sensor_address` are matched by comparing their implied sensor
-/// activation time (`effective_utc - reading_ts_s`) against `activation_utc` within ±180s.
-pub fn logged_timestamps_for_sensor(
-    readings: &[G7GlucoseReading],
-    sensor_addr: &str,
-    activation_utc: DateTime<Utc>,
-) -> Vec<u32> {
-    readings
-        .iter()
-        .filter_map(|r| {
-            let rts = r.effective_reading_ts()?;
-            if let Some(ref addr) = r.sensor_address {
-                if addr.eq_ignore_ascii_case(sensor_addr) {
-                    return Some(rts);
-                }
-                return None;
-            }
-            let r_dt = parse_utc(r.effective_utc())?;
-            let implied_act = r_dt - chrono::Duration::seconds(rts as i64);
-            if (implied_act - activation_utc).num_seconds().abs() <= 180 {
-                Some(rts)
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-pub fn sort_readings(readings: &mut [G7GlucoseReading]) {
-    readings.sort_by(|a, b| {
-        a.effective_utc()
-            .cmp(b.effective_utc())
-            .then_with(|| a.effective_reading_ts().cmp(&b.effective_reading_ts()))
-    });
-}
-
 /// Load recent readings from `path` (seamlessly bridging `path.1` after a log rollover
 /// or if `path.1` contains newer records than `path`'s oldest loaded entry).
 pub fn load_jsonl_readings(
@@ -1187,79 +902,6 @@ pub fn merge_and_write_jsonl(
         merged = merged.split_off(merged.len() - MAX_MEMORY_READINGS);
     }
     Ok(merged)
-}
-
-/// Return the newest missing `(start_s, end_s)` backfill chunk within `[min_start_s, end_s]`.
-///
-/// Detects tail gaps, interior holes (newest-first), and leading history gaps,
-/// chunking large holes to `max_chunk_s` (default 6h) per wake-up.
-pub fn find_backfill_gap(
-    logged_ts: &[u32],
-    min_start_s: u32,
-    end_s: u32,
-    max_chunk_s: u32,
-    skip_gaps: &HashSet<(u32, u32)>,
-) -> Option<(u32, u32)> {
-    if end_s.saturating_sub(min_start_s) < 240 {
-        return None;
-    }
-
-    let chunk = |gs_in: u32, ge_in: u32| -> Option<(u32, u32)> {
-        let mut gs = gs_in.max(min_start_s);
-        let ge = ge_in.min(end_s);
-        if ge.saturating_sub(gs) < 240 {
-            return None;
-        }
-        if max_chunk_s > 0 && ge - gs > max_chunk_s {
-            gs = ge - max_chunk_s;
-        }
-        let pair = (gs, ge);
-        if skip_gaps.contains(&pair) {
-            None
-        } else {
-            Some(pair)
-        }
-    };
-
-    let upper = end_s.saturating_add(300);
-    let pts: Vec<u32> = logged_ts
-        .iter()
-        .copied()
-        .filter(|&t| t >= min_start_s && t <= upper)
-        .collect::<BTreeSet<u32>>()
-        .into_iter()
-        .collect();
-
-    if pts.is_empty() {
-        return chunk(min_start_s, end_s);
-    }
-
-    // 1. Tail gap between newest logged reading and current reading (end_s + 60)
-    let last = *pts.last().unwrap();
-    if end_s.saturating_add(60).saturating_sub(last) > 450 {
-        if let Some(cand) = chunk(last.saturating_add(60), end_s) {
-            return Some(cand);
-        }
-    }
-
-    // 2. Interior holes (newest first) where consecutive readings are > 7.5 min apart
-    for idx in (1..pts.len()).rev() {
-        if pts[idx].saturating_sub(pts[idx - 1]) > 450 {
-            if let Some(cand) = chunk(pts[idx - 1].saturating_add(60), pts[idx].saturating_sub(60)) {
-                return Some(cand);
-            }
-        }
-    }
-
-    // 3. Leading gap before oldest logged reading within [min_start_s, end_s]
-    let first = pts[0];
-    if first.saturating_sub(min_start_s) > 450 {
-        if let Some(cand) = chunk(min_start_s, first.saturating_sub(60)) {
-            return Some(cand);
-        }
-    }
-
-    None
 }
 
 /// File metadata signature `(ino, mtime_sec, mtime_nsec, size)` for fast change detection in watch mode.

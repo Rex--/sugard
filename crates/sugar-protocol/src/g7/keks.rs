@@ -7,16 +7,17 @@ use std::path::Path;
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::{Aes128, Block};
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
-use p256::elliptic_curve::ops::Reduce;
-use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
+use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::elliptic_curve::Field;
 use p256::pkcs8::DecodePrivateKey;
-use p256::{AffinePoint, EncodedPoint, FieldBytes, ProjectivePoint, Scalar, U256};
+use p256::{ProjectivePoint, Scalar};
 use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
+
+use crate::crypto;
 
 pub const FIELD_SIZE: usize = 32;
 pub const PACKET_SIZE: usize = FIELD_SIZE * 5; // 160 bytes
@@ -96,11 +97,8 @@ fn dont_clear_accumulator(state: KeksState) -> bool {
 }
 
 fn scalar_from_be_bytes_mod_q(bytes: &[u8]) -> Scalar {
-    let mut padded = [0u8; 32];
-    let len = bytes.len().min(32);
-    padded[32 - len..].copy_from_slice(&bytes[bytes.len() - len..]);
-    let uint = U256::from_be_slice(&padded);
-    <Scalar as Reduce<U256>>::reduce(uint)
+    let start = bytes.len().saturating_sub(32);
+    crypto::scalar_from_be_bytes_mod_n(&bytes[start..])
 }
 
 pub fn random_exponent() -> Scalar {
@@ -113,43 +111,27 @@ pub fn random_exponent() -> Scalar {
 }
 
 pub fn point_from_bytes(x_bytes: &[u8], y_bytes: &[u8]) -> Result<ProjectivePoint, KeksError> {
-    if x_bytes.len() != FIELD_SIZE || y_bytes.len() != FIELD_SIZE {
+    if x_bytes.len() != FIELD_SIZE {
         return Err(KeksError::InvalidLength {
             expected: FIELD_SIZE,
             got: x_bytes.len(),
         });
     }
-    let x_arr: [u8; 32] = x_bytes.try_into().map_err(|_| KeksError::InvalidLength {
-        expected: FIELD_SIZE,
-        got: x_bytes.len(),
-    })?;
-    let y_arr: [u8; 32] = y_bytes.try_into().map_err(|_| KeksError::InvalidLength {
-        expected: FIELD_SIZE,
-        got: y_bytes.len(),
-    })?;
-    let xb: FieldBytes = x_arr.into();
-    let yb: FieldBytes = y_arr.into();
-    let ep = EncodedPoint::from_affine_coordinates(&xb, &yb, false);
-    let affine: Option<AffinePoint> = AffinePoint::from_encoded_point(&ep).into();
-    match affine {
-        Some(a) => Ok(ProjectivePoint::from(a)),
-        None => Err(KeksError::InvalidCurvePoint),
+    if y_bytes.len() != FIELD_SIZE {
+        return Err(KeksError::InvalidLength {
+            expected: FIELD_SIZE,
+            got: y_bytes.len(),
+        });
     }
+    crypto::point_from_xy_bytes(x_bytes, y_bytes).ok_or(KeksError::InvalidCurvePoint)
 }
 
 pub fn point_to_bytes(pt: &ProjectivePoint) -> [u8; 64] {
-    let ep = pt.to_affine().to_encoded_point(false);
-    let mut out = [0u8; 64];
-    out[0..32].copy_from_slice(ep.x().expect("non-identity point x"));
-    out[32..64].copy_from_slice(ep.y().expect("non-identity point y"));
-    out
+    crypto::point_to_xy_bytes(pt)
 }
 
 pub fn point_to_uncompressed(pt: &ProjectivePoint) -> [u8; 65] {
-    let ep = pt.to_affine().to_encoded_point(false);
-    let mut out = [0u8; 65];
-    out.copy_from_slice(ep.as_bytes());
-    out
+    crypto::point_to_uncompressed(pt)
 }
 
 #[derive(Debug, Clone)]
@@ -358,6 +340,8 @@ pub struct KeksSession {
     pub ready_for_data: bool,
     pub bond_failed: bool,
 }
+
+pub type KeksAction = (Option<Vec<u8>>, Option<Vec<u8>>);
 
 impl KeksSession {
     pub fn new(
@@ -729,7 +713,7 @@ impl KeksSession {
     }
 
     /// Return `(auth_cmd, extra_data)` to send, or `None` when entering `GET_DATA` / terminal state.
-    pub fn next_action(&mut self) -> Result<Option<(Option<Vec<u8>>, Option<Vec<u8>>)>, KeksError> {
+    pub fn next_action(&mut self) -> Result<Option<KeksAction>, KeksError> {
         debug!("next_action in {:?}", self.state);
 
         match self.state {

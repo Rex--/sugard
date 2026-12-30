@@ -24,13 +24,14 @@ use crate::ble::{
     BleError, BluezDeviceInfo,
 };
 use crate::protocol::{fmt_utc, G7GlucoseReading};
-use crate::storage::{load_state, update_state, BolusEvent};
-use crate::tandem::framing::{
+use crate::domain::pump::{BolusEvent, PumpTelemetryPatch};
+use crate::store::StateStore;
+use crate::protocol::tandem::framing::{
     packetize_unsigned, PacketAssembler, RawTandemMessage, DEFAULT_MAX_CHUNK_SIZE,
     ERROR_RESPONSE_OPCODE,
 };
-use crate::tandem::jpake::TandemJpakeAuth;
-use crate::tandem::messages::{
+use crate::protocol::tandem::jpake::TandemJpakeAuth;
+use crate::protocol::tandem::messages::{
     build_history_log_request_cargo, parse_bolus_history_log_record, parse_cgm_history_log_record,
     parse_history_log_stream_raw, parse_qualifying_events, ApiVersion, CgmStatus, CgmStatusC,
     ControlIqInfoV2, ControlIqIob, CurrentBasalStatus, CurrentEgvGuiData, HistoryLogStatus,
@@ -49,16 +50,15 @@ use crate::tandem::messages::{
     QE_PUMP_RESUME, QE_PUMP_SUSPEND, QE_REMAINING_INSULIN, QE_TIME_CHANGE,
 };
 
-pub const TANDEM_SERVICE_UUID: &str = "0000fdfb-0000-1000-8000-00805f9b34fb";
-pub const CURRENT_STATUS_CHAR_UUID: &str = "7b83fff6-9f77-4e5c-8064-aae2c24838b9";
-pub const QUALIFYING_EVENTS_CHAR_UUID: &str = "7b83fff7-9f77-4e5c-8064-aae2c24838b9";
-pub const HISTORY_LOG_CHAR_UUID: &str = "7b83fff8-9f77-4e5c-8064-aae2c24838b9";
-pub const AUTHORIZATION_CHAR_UUID: &str = "7b83fff9-9f77-4e5c-8064-aae2c24838b9";
+pub use crate::protocol::tandem::{
+    AUTHORIZATION_CHAR_UUID, CURRENT_STATUS_CHAR_UUID, HISTORY_LOG_CHAR_UUID,
+    QUALIFYING_EVENTS_CHAR_UUID, TANDEM_SERVICE_UUID,
+};
 
 const CLEAR_QUALIFYING_EVENTS_VALUE: [u8; 4] = [0, 0, 0, 0];
 const TANDEM_NAME_PREFIXES: &[&str] = &["tslim X2", "Tandem Mobi"];
 
-fn is_tandem_adv(dev_name: &str, uuids: &[String]) -> bool {
+pub(crate) fn is_tandem_adv(dev_name: &str, uuids: &[String]) -> bool {
     if TANDEM_NAME_PREFIXES.iter().any(|p| dev_name.starts_with(p)) {
         return true;
     }
@@ -297,6 +297,7 @@ pub struct TandemHistorySync {
 pub struct TandemSnapshot {
     pub reading: Option<G7GlucoseReading>,
     pub last_bolus: Option<BolusEvent>,
+    pub patch: PumpTelemetryPatch,
     pub pump_time_s: u32,
     pub pump_time_utc: chrono::DateTime<Utc>,
 }
@@ -487,6 +488,7 @@ impl<'a> TandemSession<'a> {
         id
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_and_recv_on(
         conn: &Connection,
         char_path: &OwnedObjectPath,
@@ -595,28 +597,28 @@ impl<'a> TandemSession<'a> {
         state_path: &Path,
         force_fresh: bool,
     ) -> Result<[u8; 32], BleError> {
-        let state = load_state(state_path);
+        let store = StateStore::from_state_path(state_path);
+        let creds = store.load_credentials();
         let cached_secret: Option<[u8; 32]> = if force_fresh {
             None
         } else {
-            state
-                .pump
-                .as_ref()
-                .and_then(|p| p.derived_secret.as_deref())
+            creds
+                .pump_derived_secret
+                .as_deref()
                 .and_then(|h| hex::decode(h).ok())
                 .and_then(|b| b.try_into().ok())
         };
 
         let code_str = pairing_code
             .map(String::from)
-            .or_else(|| state.pump.as_ref().and_then(|p| p.pairing_code.clone()))
+            .or(creds.pump_pairing_code)
             .unwrap_or_default();
 
         if let Some(secret) = cached_secret {
             info!("Attempting fast Tandem JPAKE key confirmation with cached derived secret...");
             match self.run_jpake_exchange(&code_str, Some(secret)).await {
                 Ok(sec) => {
-                    self.persist_auth(state_path, &code_str, sec);
+                    self.persist_auth(&store, &code_str, sec);
                     return Ok(sec);
                 }
                 Err(BleError::Auth(msg)) if pairing_code.is_some() => {
@@ -624,10 +626,8 @@ impl<'a> TandemSession<'a> {
                         "Cached Tandem derived secret rejected ({}); retrying full 6-digit EC-JPAKE with supplied code...",
                         msg
                     );
-                    let _ = update_state(state_path, |st| {
-                        if let Some(ref mut p) = st.pump {
-                            p.derived_secret = None;
-                        }
+                    let _ = store.update_credentials(|c| {
+                        c.pump_derived_secret = None;
                     });
                 }
                 Err(err) => {
@@ -645,7 +645,7 @@ impl<'a> TandemSession<'a> {
 
         info!("Running full Tandem 6-digit EC-JPAKE handshake...");
         let sec = self.run_jpake_exchange(&code_str, None).await?;
-        self.persist_auth(state_path, &code_str, sec);
+        self.persist_auth(&store, &code_str, sec);
         Ok(sec)
     }
 
@@ -677,21 +677,27 @@ impl<'a> TandemSession<'a> {
         }
     }
 
-    fn persist_auth(&self, state_path: &Path, code: &str, secret: [u8; 32]) {
+    fn persist_auth(&self, store: &StateStore, code: &str, secret: [u8; 32]) {
         let addr = self.device.address.to_uppercase();
         let name = self.device.name.clone();
-        let _ = update_state(state_path, |st| {
-            let pump = st.pump.get_or_insert_with(Default::default);
-            pump.address = Some(addr);
-            if name.is_some() {
-                pump.name = name;
-            }
+        if let Err(err) = store.update_credentials(|c| {
             if !code.is_empty() {
-                pump.pairing_code = Some(code.to_string());
+                c.pump_pairing_code = Some(code.to_string());
             }
-            pump.derived_secret = Some(hex::encode(secret));
-            pump.updated_utc = Some(fmt_utc(Utc::now()));
-        });
+            c.pump_derived_secret = Some(hex::encode(secret));
+        }) {
+            warn!("Failed to persist Tandem credentials: {}", err);
+        }
+        if let Err(err) = store.update_devices(|d| {
+            d.active_sources
+                .insert(crate::domain::source::SourceKind::Tandem);
+            d.pump_address = Some(addr);
+            if name.is_some() {
+                d.pump_name = name;
+            }
+        }) {
+            warn!("Failed to persist Tandem device metadata: {}", err);
+        }
     }
 
     pub async fn clear_qualifying_events(&self) {
@@ -1100,10 +1106,9 @@ impl<'a> TandemSession<'a> {
         })
     }
 
-    /// Query a complete read-only snapshot of live CGM + pump telemetry and persist to `g7_state.json`.
+    /// Query a complete read-only snapshot of live CGM + pump telemetry.
     pub async fn fetch_full_snapshot(
         &mut self,
-        state_path: &Path,
         fetch_version: bool,
     ) -> Result<TandemSnapshot, BleError> {
         let tsr = self.query_time_since_reset().await?;
@@ -1174,71 +1179,48 @@ impl<'a> TandemSession<'a> {
         });
 
         let now_str = fmt_utc(now);
-        let _ = update_state(state_path, |st| {
-            st.active_source = Some("tandem".into());
-            let p = st.pump.get_or_insert_with(Default::default);
-            p.address = Some(self.device.address.to_uppercase());
-            if let Some(ref nm) = self.device.name {
-                p.name = Some(nm.clone());
-            }
-            if let Some(ref av) = api_ver {
-                p.api_version = Some(format!("{}.{}", av.major, av.minor));
-            }
-            if let Some(ref pv) = pump_ver {
-                p.serial_num = Some(pv.serial_num);
-                p.pump_rev = Some(pv.pump_rev.clone());
-            }
-            if let Some(ref b) = bat {
-                p.battery_pct = Some(b.battery_pct);
-                p.charging = Some(b.charging);
-            }
-            if let Some(ref i) = iob {
-                p.iob_units = Some(i.displayed_iob_units());
-                p.iob_time_remaining_s = Some(i.time_remaining_s);
-                p.iob_updated_utc = Some(now_str.clone());
-            }
-            if let Some(ref r) = ins {
-                p.remaining_insulin_units = Some(r.remaining_units);
-            }
-            if let Some(ref bs) = basal {
-                p.current_basal_rate = Some(bs.current_rate_u_hr());
-                p.profile_basal_rate = Some(bs.profile_rate_u_hr());
-            }
-            if let Some(ref bl) = bolus {
-                if bl.status != 0 && bl.delivered_milliunits > 0 {
-                    p.last_bolus_units = Some(bl.delivered_units());
-                    p.last_bolus_utc = last_bolus_utc.clone();
-                }
-            }
-            if let Some(ref c) = ciq {
-                p.control_iq_mode = Some(c.mode_label().to_string());
-            }
-            if let Some(ref m) = mirror {
-                p.ap_control_state = Some(m.ap_control_state_name().to_string());
-            }
-            if let Some(ref cs) = cgm_st {
-                p.cgm_session_state = Some(cs.session_state_name().to_string());
-                if sensor_started_utc.is_some() {
-                    p.sensor_started_utc = sensor_started_utc.clone();
-                }
-            }
-            if let Some(ref csc) = cgm_st_c {
-                if let Some(kind) = csc.sensor_type_name() {
-                    p.cgm_sensor_type = Some(kind.to_string());
-                }
-                if csc.session_duration_s > 0 {
-                    p.cgm_session_duration_s = Some(csc.session_duration_s);
-                }
-                p.cgm_session_remaining_s = Some(csc.session_time_remaining_s);
-                p.cgm_grace_period = Some(csc.grace_period);
-                p.cgm_status_updated_utc = Some(now_str.clone());
-            }
-            p.updated_utc = Some(now_str.clone());
-        });
-
+        let patch = PumpTelemetryPatch {
+            address: Some(self.device.address.to_uppercase()),
+            name: self.device.name.clone(),
+            api_version: api_ver.as_ref().map(|av| format!("{}.{}", av.major, av.minor)),
+            serial_num: pump_ver.as_ref().map(|pv| pv.serial_num),
+            pump_rev: pump_ver.as_ref().map(|pv| pv.pump_rev.clone()),
+            battery_pct: bat.as_ref().map(|b| b.battery_pct),
+            charging: bat.as_ref().map(|b| b.charging),
+            iob_units: iob.as_ref().map(|i| i.displayed_iob_units()),
+            iob_time_remaining_s: iob.as_ref().map(|i| i.time_remaining_s),
+            iob_updated_utc: iob.as_ref().map(|_| now_str.clone()),
+            remaining_insulin_units: ins.as_ref().map(|r| r.remaining_units),
+            current_basal_rate: basal.as_ref().map(|bs| bs.current_rate_u_hr()),
+            profile_basal_rate: basal.as_ref().map(|bs| bs.profile_rate_u_hr()),
+            last_bolus_units: bolus
+                .as_ref()
+                .filter(|bl| bl.status != 0 && bl.delivered_milliunits > 0)
+                .map(|bl| bl.delivered_units()),
+            last_bolus_utc: bolus
+                .as_ref()
+                .filter(|bl| bl.status != 0 && bl.delivered_milliunits > 0)
+                .and(last_bolus_utc.clone()),
+            control_iq_mode: ciq.as_ref().map(|c| c.mode_label().to_string()),
+            ap_control_state: mirror.as_ref().map(|m| m.ap_control_state_name().to_string()),
+            cgm_session_state: cgm_st.as_ref().map(|cs| cs.session_state_name().to_string()),
+            cgm_sensor_type: cgm_st_c
+                .as_ref()
+                .and_then(|csc| csc.sensor_type_name().map(str::to_string)),
+            cgm_session_duration_s: cgm_st_c
+                .as_ref()
+                .filter(|csc| csc.session_duration_s > 0)
+                .map(|csc| csc.session_duration_s),
+            cgm_session_remaining_s: cgm_st_c.as_ref().map(|csc| csc.session_time_remaining_s),
+            cgm_grace_period: cgm_st_c.as_ref().map(|csc| csc.grace_period),
+            cgm_status_updated_utc: cgm_st_c.as_ref().map(|_| now_str.clone()),
+            sensor_started_utc,
+            updated_utc: Some(now_str),
+        };
         Ok(TandemSnapshot {
             reading,
             last_bolus: last_bolus_event,
+            patch,
             pump_time_s: tsr.current_time_s,
             pump_time_utc: now,
         })
@@ -1248,11 +1230,10 @@ impl<'a> TandemSession<'a> {
     pub async fn handle_qualifying_event(
         &mut self,
         raw_qe: &[u8],
-        state_path: &Path,
-    ) -> Result<(Option<G7GlucoseReading>, Option<BolusEvent>), BleError> {
+    ) -> Result<(Option<G7GlucoseReading>, Option<BolusEvent>, Option<PumpTelemetryPatch>), BleError> {
         let mask = parse_qualifying_events(raw_qe);
         if mask == 0 {
-            return Ok((None, None));
+            return Ok((None, None, None));
         }
         debug!("Tandem QualifyingEvent bitmask=0x{:08x}", mask);
         self.clear_qualifying_events().await;
@@ -1357,68 +1338,43 @@ impl<'a> TandemSession<'a> {
         });
 
         let now_str = fmt_utc(now);
-        if mirror.is_some()
-            || cgm_st.is_some()
-            || iob.is_some()
-            || basal.is_some()
-            || bolus.is_some()
-            || ciq.is_some()
-            || bat.is_some()
-            || ins.is_some()
-        {
-            let _ = update_state(state_path, |st| {
-                st.active_source = Some("tandem".into());
-                let p = st.pump.get_or_insert_with(Default::default);
-                if let Some(ref b) = bat {
-                    p.battery_pct = Some(b.battery_pct);
-                    p.charging = Some(b.charging);
-                }
-                if let Some(ref i) = iob {
-                    p.iob_units = Some(i.displayed_iob_units());
-                    p.iob_time_remaining_s = Some(i.time_remaining_s);
-                    p.iob_updated_utc = Some(now_str.clone());
-                }
-                if let Some(ref r) = ins {
-                    p.remaining_insulin_units = Some(r.remaining_units);
-                }
-                if let Some(ref bs) = basal {
-                    p.current_basal_rate = Some(bs.current_rate_u_hr());
-                    p.profile_basal_rate = Some(bs.profile_rate_u_hr());
-                }
-                if let Some(ref bl) = bolus {
-                    if bl.status != 0 && bl.delivered_milliunits > 0 {
-                        p.last_bolus_units = Some(bl.delivered_units());
-                        p.last_bolus_utc = last_bolus_utc.clone();
-                    }
-                }
-                if let Some(ref c) = ciq {
-                    p.control_iq_mode = Some(c.mode_label().to_string());
-                }
-                if let Some(ref m) = mirror {
-                    p.ap_control_state = Some(m.ap_control_state_name().to_string());
-                }
-                if let Some(ref cs) = cgm_st {
-                    p.cgm_session_state = Some(cs.session_state_name().to_string());
-                    if sensor_started_utc.is_some() {
-                        p.sensor_started_utc = sensor_started_utc.clone();
-                    }
-                }
-                if let Some(ref csc) = cgm_st_c {
-                    if let Some(kind) = csc.sensor_type_name() {
-                        p.cgm_sensor_type = Some(kind.to_string());
-                    }
-                    if csc.session_duration_s > 0 {
-                        p.cgm_session_duration_s = Some(csc.session_duration_s);
-                    }
-                    p.cgm_session_remaining_s = Some(csc.session_time_remaining_s);
-                    p.cgm_grace_period = Some(csc.grace_period);
-                    p.cgm_status_updated_utc = Some(now_str.clone());
-                }
-                p.updated_utc = Some(now_str.clone());
-            });
-        }
+        let patch = PumpTelemetryPatch {
+            battery_pct: bat.as_ref().map(|b| b.battery_pct),
+            charging: bat.as_ref().map(|b| b.charging),
+            iob_units: iob.as_ref().map(|i| i.displayed_iob_units()),
+            iob_time_remaining_s: iob.as_ref().map(|i| i.time_remaining_s),
+            iob_updated_utc: iob.as_ref().map(|_| now_str.clone()),
+            remaining_insulin_units: ins.as_ref().map(|r| r.remaining_units),
+            current_basal_rate: basal.as_ref().map(|bs| bs.current_rate_u_hr()),
+            profile_basal_rate: basal.as_ref().map(|bs| bs.profile_rate_u_hr()),
+            last_bolus_units: bolus
+                .as_ref()
+                .filter(|bl| bl.status != 0 && bl.delivered_milliunits > 0)
+                .map(|bl| bl.delivered_units()),
+            last_bolus_utc: bolus
+                .as_ref()
+                .filter(|bl| bl.status != 0 && bl.delivered_milliunits > 0)
+                .and(last_bolus_utc.clone()),
+            control_iq_mode: ciq.as_ref().map(|c| c.mode_label().to_string()),
+            ap_control_state: mirror.as_ref().map(|m| m.ap_control_state_name().to_string()),
+            cgm_session_state: cgm_st.as_ref().map(|cs| cs.session_state_name().to_string()),
+            cgm_sensor_type: cgm_st_c
+                .as_ref()
+                .and_then(|csc| csc.sensor_type_name().map(str::to_string)),
+            cgm_session_duration_s: cgm_st_c
+                .as_ref()
+                .filter(|csc| csc.session_duration_s > 0)
+                .map(|csc| csc.session_duration_s),
+            cgm_session_remaining_s: cgm_st_c.as_ref().map(|csc| csc.session_time_remaining_s),
+            cgm_grace_period: cgm_st_c.as_ref().map(|csc| csc.grace_period),
+            cgm_status_updated_utc: cgm_st_c.as_ref().map(|_| now_str.clone()),
+            sensor_started_utc,
+            updated_utc: Some(now_str),
+            ..Default::default()
+        };
+        let patch_opt = (!patch.is_empty()).then_some(patch);
 
-        Ok((reading, last_bolus_event))
+        Ok((reading, last_bolus_event, patch_opt))
     }
 
     pub async fn disconnect(self) {
@@ -1428,4 +1384,61 @@ impl<'a> TandemSession<'a> {
         )
         .await;
     }
+}
+
+/// Send a CRC-framed Tandem message over any `Link` (live `GattLink` or test `FakeLink`),
+/// enforcing the `LinkSpec.writable` allowlist on every packet written.
+pub async fn send_and_recv_on_link<L: crate::transport::Link>(
+    link: &L,
+    char_uuid: &str,
+    rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    opcode: u8,
+    tx_id: u8,
+    cargo: &[u8],
+    resp_timeout: Duration,
+) -> Result<RawTandemMessage, crate::transport::TransportError> {
+    while rx.try_recv().is_ok() {}
+    let disc_rx = link.disconnected();
+    for pkt in packetize_unsigned(opcode, tx_id, cargo, DEFAULT_MAX_CHUNK_SIZE) {
+        if *disc_rx.borrow() {
+            return Err(crate::transport::TransportError::Disconnected(
+                "disconnected before write".into(),
+            ));
+        }
+        link.write(char_uuid, &pkt, true).await?;
+    }
+
+    let mut asm = PacketAssembler::new();
+    let deadline = Instant::now() + resp_timeout;
+    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        if *disc_rx.borrow() {
+            return Err(crate::transport::TransportError::Disconnected(
+                "disconnected waiting for reply".into(),
+            ));
+        }
+        match timeout(rem.min(Duration::from_millis(250)), rx.recv()).await {
+            Ok(Some(raw)) => match asm.feed(&raw) {
+                Ok(Some(msg)) if msg.tx_id == tx_id => {
+                    if msg.opcode == ERROR_RESPONSE_OPCODE {
+                        return Err(crate::transport::TransportError::Other(format!(
+                            "ErrorResponse cargo={}",
+                            hex::encode(&msg.cargo)
+                        )));
+                    }
+                    return Ok(msg);
+                }
+                Ok(_) => continue,
+                Err(_) => asm.reset(),
+            },
+            Ok(None) => {
+                return Err(crate::transport::TransportError::Disconnected(
+                    "notification channel closed".into(),
+                ));
+            }
+            Err(_) => continue,
+        }
+    }
+    Err(crate::transport::TransportError::Timeout(format!(
+        "timed out waiting for Tandem opcode {opcode}"
+    )))
 }

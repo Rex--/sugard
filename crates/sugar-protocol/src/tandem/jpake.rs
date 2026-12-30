@@ -4,12 +4,17 @@
 //! from `jwoglom/pumpX2` (mbedTLS / Thread EC-JPAKE on P-256 with SHA-256).
 
 use p256::elliptic_curve::ops::Reduce;
-use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
 use p256::elliptic_curve::Field;
-use p256::{EncodedPoint, ProjectivePoint, Scalar, U256};
+use p256::{ProjectivePoint, Scalar, U256};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+pub use crate::crypto::hmac_sha256;
+use crate::crypto::{
+    ct_eq, point_from_sec1_bytes, point_to_uncompressed,
+    scalar_from_be_bytes_mod_n as bytes_to_scalar, scalar_to_be32,
+};
 
 pub const CLIENT_ID: &[u8] = b"client";
 pub const SERVER_ID: &[u8] = b"server";
@@ -39,32 +44,6 @@ pub enum TandemAuthError {
     KeyConfirmationFailed,
 }
 
-/// Pure-Rust HMAC-SHA256 (zero external crate dependency beyond `sha2`).
-pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut k = [0u8; 64];
-    if key.len() > 64 {
-        let h = Sha256::digest(key);
-        k[..32].copy_from_slice(&h);
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= k[i];
-        opad[i] ^= k[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(data);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    outer.finalize().into()
-}
-
 /// Tandem HKDF-SHA256 matching `Hkdf.build(nonce, derivedSecret)`.
 ///
 /// 1. `prk = HMAC-SHA256(key = nonce, data = key_material)`
@@ -75,60 +54,9 @@ pub fn tandem_hkdf(nonce: &[u8], key_material: &[u8]) -> [u8; 32] {
     hmac_sha256(&prk, &[0x01])
 }
 
-/// Constant-time 32-byte comparison.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-/// Convert arbitrary big-endian unsigned bytes (<= 32 bytes) to a P-256 `Scalar` mod n.
-fn bytes_to_scalar(be: &[u8]) -> Scalar {
-    if be.len() <= 32 {
-        let mut padded = [0u8; 32];
-        padded[32 - be.len()..].copy_from_slice(be);
-        <Scalar as Reduce<U256>>::reduce_bytes(&padded.into())
-    } else {
-        // Reduce byte-by-byte via Horner's rule mod n
-        let mut acc = Scalar::ZERO;
-        let base = Scalar::from(256u64);
-        for &b in be {
-            acc = acc * base + Scalar::from(b as u64);
-        }
-        acc
-    }
-}
-
-fn scalar_to_be32(s: &Scalar) -> [u8; 32] {
-    let bytes = s.to_bytes();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&bytes);
-    out
-}
-
-fn point_to_uncompressed(p: &ProjectivePoint) -> [u8; 65] {
-    let ep = p.to_affine().to_encoded_point(false);
-    let mut out = [0u8; 65];
-    out.copy_from_slice(ep.as_bytes());
-    out
-}
-
 fn point_from_bytes(bytes: &[u8]) -> Result<ProjectivePoint, TandemAuthError> {
-    let ep = EncodedPoint::from_bytes(bytes)
-        .map_err(|_| TandemAuthError::InvalidPacket("invalid SEC1 point".into()))?;
-    let opt = ProjectivePoint::from_encoded_point(&ep);
-    if bool::from(opt.is_some()) {
-        Ok(opt.unwrap())
-    } else {
-        Err(TandemAuthError::InvalidPacket(
-            "point not on P-256 curve".into(),
-        ))
-    }
+    point_from_sec1_bytes(bytes)
+        .ok_or_else(|| TandemAuthError::InvalidPacket("invalid or off-curve SEC1 point".into()))
 }
 
 /// Generate a random scalar in `[1, n-1]` using the supplied RNG (matches BouncyCastle's

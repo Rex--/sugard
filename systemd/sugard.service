@@ -1,5 +1,5 @@
 [Unit]
-Description=sugard — Pure-Rust BLE Glucose & Insulin Pump Daemon (Tandem)
+Description=sugard — Pure-Rust BLE Glucose & Insulin Pump Daemon (Tandem / Dexcom G7)
 After=default.target bluetooth.target
 
 [Service]

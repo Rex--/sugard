@@ -1027,6 +1027,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "sugar-domain"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "sugar-protocol"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "anyhow",
+ "chrono",
+ "hex",
+ "p256",
+ "rand_core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sugar-domain",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "sugard"
 version = "0.1.0"
 dependencies = [
@@ -1042,6 +1070,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sugar-domain",
+ "sugar-protocol",
  "tempfile",
  "thiserror",
  "tokio",
