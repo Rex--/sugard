@@ -12,8 +12,8 @@ use sugard::domain::pump::{BolusEvent, PumpTelemetryPatch};
 use sugard::domain::source::SourceKind;
 use sugard::protocol::G7GlucoseReading;
 use sugard::store::{
-    denormalize_source, normalize_source, CredentialsStore, ExportFormat, ExportKind, SugarDb,
-    SugarPaths, SCHEMA_VERSION,
+    normalize_source, CredentialsStore, ExportFormat, ExportKind, SugarDb, SugarPaths,
+    SCHEMA_VERSION,
 };
 
 fn reading(
@@ -122,10 +122,6 @@ fn sqlite_source_normalization_and_computed_read_fields() {
     assert_eq!(normalize_source("backfill"), ("g7".into(), true));
     assert_eq!(normalize_source("pump"), ("tandem".into(), false));
     assert_eq!(normalize_source("pump_history"), ("tandem".into(), true));
-    assert_eq!(denormalize_source("g7", false), "live");
-    assert_eq!(denormalize_source("g7", true), "backfill");
-    assert_eq!(denormalize_source("tandem", false), "pump");
-    assert_eq!(denormalize_source("tandem", true), "pump_history");
 
     let dir = TempDir::new().unwrap();
     let db = SugarDb::open(&dir.path().join("sugar.db")).unwrap();
@@ -166,13 +162,13 @@ fn sqlite_source_normalization_and_computed_read_fields() {
     // Verify computed fields on read.
     let out = db.recent_readings(10).unwrap();
     assert_eq!(out.len(), 2);
-    assert_eq!(out[0].source, "backfill");
+    assert_eq!(out[0].source, "g7");
     assert_eq!(out[0].sensor_address.as_deref(), Some("AA:BB:CC:DD:EE:01"));
     assert!((out[0].glucose_mmol.unwrap() - 9.99).abs() < 0.02);
     assert_eq!(out[0].state_name, "OK");
     assert_eq!(out[0].trend_arrow, "↗");
     assert_eq!(out[0].raw_hex, "");
-    assert_eq!(out[1].source, "pump_history");
+    assert_eq!(out[1].source, "tandem");
     assert_eq!(out[1].trend_arrow, "↑");
 }
 

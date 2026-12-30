@@ -858,7 +858,7 @@ pub fn render_dashboard(
         _ => {
             meta.pump.is_some()
                 && (latest
-                    .map(|l| l.source == "pump" || l.source == "pump_history")
+                    .map(|l| l.source == "tandem" || l.source == "pump" || l.source == "pump_history")
                     .unwrap_or(false)
                     || meta.pump.as_ref().and_then(|p| p.updated_utc.as_deref())
                         > meta.sensor.updated_utc.as_deref())
@@ -1458,14 +1458,12 @@ pub fn render_dashboard(
                 },
                 8,
             );
-            let src_s = clip_chars(
-                if r.source.is_empty() {
-                    "live"
-                } else {
-                    &r.source
-                },
-                8,
-            );
+            let src_label = match r.source.as_str() {
+                "" | "live" | "backfill" => "g7",
+                "pump" | "pump_history" => "tandem",
+                other => other,
+            };
+            let src_s = clip_chars(src_label, 8);
             let row = format!("  {ts_s:<19}  {val_s}  {d_s}  {tr_pad}  {st_s:<8}  {src_s:<8}");
             lines.push(box_plain_line(&row, inner_w));
         }

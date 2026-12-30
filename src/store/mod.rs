@@ -9,6 +9,6 @@ pub use credentials::{CredentialsFile, CredentialsStore, SensorCredentials};
 pub use lock::{is_lock_held, with_path_lock, FileLock};
 pub use paths::SugarPaths;
 pub use sqlite::{
-    denormalize_source, normalize_source, DbError, DbResult, ExportFormat, ExportKind, SugarDb,
-    TelemetryExportRow, SCHEMA_VERSION,
+    normalize_source, DbError, DbResult, ExportFormat, ExportKind, SugarDb, TelemetryExportRow,
+    SCHEMA_VERSION,
 };
