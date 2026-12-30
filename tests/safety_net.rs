@@ -31,6 +31,7 @@ fn sample_reading(utc: &str, mgdl: u16, ts_s: u32, seq: u32, source: &str) -> G7
         info: 0,
         raw_hex: format!("{seq:08x}"),
         source: source.to_string(),
+        is_backfill: false,
         reading_ts_s: Some(ts_s),
         reading_utc: Some(utc.to_string()),
         sensor_address: Some("AA:BB:CC:DD:EE:FF".to_string()),

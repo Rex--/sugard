@@ -46,6 +46,7 @@ fn reading(utc: &str, mgdl: u16, arrow: &str) -> G7GlucoseReading {
         info: 0,
         raw_hex: "01".to_string(),
         source: "pump".to_string(),
+        is_backfill: false,
         reading_ts_s: Some(3600),
         reading_utc: Some(utc.to_string()),
         sensor_address: Some("11:22:33:44:55:66".to_string()),

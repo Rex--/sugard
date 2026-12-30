@@ -43,6 +43,7 @@ fn reading(
         info: 0,
         raw_hex: "deadbeef".to_string(),
         source: source.to_string(),
+        is_backfill: false,
         reading_ts_s: Some(ts_s),
         reading_utc: Some(utc.to_string()),
         sensor_address: addr.map(str::to_string),
@@ -163,12 +164,14 @@ fn sqlite_source_normalization_and_computed_read_fields() {
     let out = db.recent_readings(10).unwrap();
     assert_eq!(out.len(), 2);
     assert_eq!(out[0].source, "g7");
+    assert!(out[0].is_backfill);
     assert_eq!(out[0].sensor_address.as_deref(), Some("AA:BB:CC:DD:EE:01"));
     assert!((out[0].glucose_mmol.unwrap() - 9.99).abs() < 0.02);
     assert_eq!(out[0].state_name, "OK");
     assert_eq!(out[0].trend_arrow, "↗");
     assert_eq!(out[0].raw_hex, "");
     assert_eq!(out[1].source, "tandem");
+    assert!(out[1].is_backfill);
     assert_eq!(out[1].trend_arrow, "↑");
 }
 

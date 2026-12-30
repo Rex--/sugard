@@ -612,7 +612,8 @@ impl SugarDb {
             };
             let recv_epoch = parse_epoch(&r.received_utc);
             let received_col = recv_epoch.filter(|&e| e != epoch_s);
-            let (norm_src, is_bf) = normalize_source(&r.source);
+            let (norm_src, src_bf) = normalize_source(&r.source);
+            let is_bf = r.is_backfill || src_bf;
             let addr_up = r
                 .sensor_address
                 .as_deref()
@@ -1185,7 +1186,8 @@ impl SugarDb {
         let arrow_override: Option<String> = r.get(7)?;
         let predicted_mgdl: Option<u16> = r.get::<_, Option<i64>>(8)?.map(|v| v as u16);
         let source_raw: String = r.get(9)?;
-        let sensor_address: Option<String> = r.get(10)?;
+        let is_backfill: bool = r.get::<_, i64>(10)? != 0;
+        let sensor_address: Option<String> = r.get(11)?;
 
         let reading_utc = epoch_to_utc(epoch_s);
         let received_utc = epoch_to_utc(recv_s);
@@ -1210,6 +1212,7 @@ impl SugarDb {
             info: 0,
             raw_hex: String::new(),
             source: source_raw,
+            is_backfill,
             reading_ts_s: rts,
             reading_utc: Some(reading_utc),
             sensor_address,
@@ -1223,7 +1226,7 @@ impl SugarDb {
             .query_row(
                 "SELECT r.epoch_s, r.received_epoch_s, r.reading_ts_s, r.sequence,
                         r.glucose_mgdl, r.state_code, r.trend_mgdl_min, r.trend_arrow,
-                        r.predicted_mgdl, r.source, s.sensor_address
+                        r.predicted_mgdl, r.source, r.is_backfill, s.sensor_address
                  FROM readings r
                  LEFT JOIN sensor_sessions s ON s.id = r.session_id
                  WHERE r.glucose_mgdl IS NOT NULL
@@ -1242,7 +1245,7 @@ impl SugarDb {
         let mut stmt = conn.prepare(
             "SELECT r.epoch_s, r.received_epoch_s, r.reading_ts_s, r.sequence,
                     r.glucose_mgdl, r.state_code, r.trend_mgdl_min, r.trend_arrow,
-                    r.predicted_mgdl, r.source, s.sensor_address
+                    r.predicted_mgdl, r.source, r.is_backfill, s.sensor_address
              FROM readings r
              LEFT JOIN sensor_sessions s ON s.id = r.session_id
              ORDER BY r.epoch_s DESC, COALESCE(r.reading_ts_s, 0) DESC, r.id DESC
@@ -1262,7 +1265,7 @@ impl SugarDb {
         let mut stmt = conn.prepare(
             "SELECT r.epoch_s, r.received_epoch_s, r.reading_ts_s, r.sequence,
                     r.glucose_mgdl, r.state_code, r.trend_mgdl_min, r.trend_arrow,
-                    r.predicted_mgdl, r.source, s.sensor_address
+                    r.predicted_mgdl, r.source, r.is_backfill, s.sensor_address
              FROM readings r
              LEFT JOIN sensor_sessions s ON s.id = r.session_id
              WHERE r.epoch_s >= ?1

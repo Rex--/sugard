@@ -57,6 +57,10 @@ fn default_state_name() -> String {
     "Unknown".to_string()
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct G7GlucoseReading {
     #[serde(default)]
@@ -93,6 +97,8 @@ pub struct G7GlucoseReading {
     pub raw_hex: String,
     #[serde(default = "default_source")]
     pub source: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_backfill: bool,
     #[serde(default)]
     pub reading_ts_s: Option<u32>,
     #[serde(default)]
@@ -154,7 +160,7 @@ impl G7GlucoseReading {
         } else {
             ""
         };
-        let tag = if self.source == "backfill" {
+        let tag = if self.is_backfill || self.source == "backfill" {
             "[BF]"
         } else {
             ""

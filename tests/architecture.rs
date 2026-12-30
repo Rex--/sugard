@@ -57,6 +57,7 @@ fn make_reading(
         info: 0,
         raw_hex: raw_hex.to_string(),
         source: source.to_string(),
+        is_backfill: false,
         reading_ts_s: Some(ts_s),
         reading_utc: Some(utc.to_string()),
         sensor_address: addr.map(str::to_string),

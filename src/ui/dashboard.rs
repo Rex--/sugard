@@ -1458,12 +1458,18 @@ pub fn render_dashboard(
                 },
                 8,
             );
-            let src_label = match r.source.as_str() {
+            let src_base = match r.source.as_str() {
                 "" | "live" | "backfill" => "g7",
                 "pump" | "pump_history" => "tandem",
                 other => other,
             };
-            let src_s = clip_chars(src_label, 8);
+            let is_bf = r.is_backfill || matches!(r.source.as_str(), "backfill" | "pump_history");
+            let src_full = if is_bf {
+                format!("{src_base}+")
+            } else {
+                src_base.to_string()
+            };
+            let src_s = clip_chars(&src_full, 8);
             let row = format!("  {ts_s:<19}  {val_s}  {d_s}  {tr_pad}  {st_s:<8}  {src_s:<8}");
             lines.push(box_plain_line(&row, inner_w));
         }
